@@ -4752,7 +4752,7 @@ def triton_fp_fusion_enabled() -> bool:
     return (
         config.triton.enable_fp_fusion
         and not config.emulate_precision_casts
-        and not (config.deterministic or config.batch_invariant)
+        and not (config.deterministic_mode_enabled() or config.batch_invariant)
     )
 
 
