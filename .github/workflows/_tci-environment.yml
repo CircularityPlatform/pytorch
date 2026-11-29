@@ -1,0 +1,335 @@
+# Owner(s): ["module: ci"]
+#
+# The tests of one environment of experimental-unstable.yml: listed, then run in shards.
+name: tci-environment
+
+on:
+  workflow_call:
+    inputs:
+      build:
+        required: true
+        type: string
+        description: The fields of the build as JSON, an entry of the table of experimental-unstable.yml.
+      environment:
+        required: true
+        type: string
+        description: The fields of the environment as JSON, one of the `tests` of the build.
+
+env:
+  # The compiler cache that the builds on main fill. The tests have it as on main, whose
+  # times the plan uses: those that compile C++ extensions do it through sccache.
+  SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
+  SCCACHE_REGION: us-east-1
+  # The environment's name in the names of files: its fields, with the number of devices
+  # and the mode where the entry has them.
+  NAME: ${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}-${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format('-{0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format('-{0}', fromJSON(inputs.environment).mode) || '' }}
+  # The wheel of the build, as _tci-wheel.yml names it.
+  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}
+
+jobs:
+  collect:
+    # With the environment, as its entry names it: the device, and the number of devices
+    # and the mode where the entry has them. The list of a run's jobs shows a job under
+    # its build by what follows the last " / " of its name, which is this.
+    name: collect (${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format(' × {0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format(', {0}', fromJSON(inputs.environment).mode) || '' }})
+    runs-on: ${{ fromJSON(inputs.environment).collector }}
+    outputs:
+      # The entries of the test job, one for each shard of the plan.
+      shards: ${{ steps.plan.outputs.shards }}
+    # In the image of the build, where the runner starts the job in one. An entry with
+    # `docker` starts its container in a step, and macOS and Windows have none.
+    container:
+      image: ${{ !fromJSON(inputs.environment).docker && fromJSON(inputs.build).image || '' }}
+    defaults:
+      run:
+        # Also on Windows, whose own shell is another.
+        shell: bash
+    steps:
+      # Windows: before the checkout, for the long paths and the links of the tree.
+      - if: fromJSON(inputs.build).os == 'windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.symlinks true
+          git config --global core.ignorecase false
+          git config --global core.fsmonitor false
+      # Linux: in a container the checkout is another user's.
+      - if: fromJSON(inputs.build).os == 'linux'
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # Without submodules: the tests are listed against the wheel.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # macOS: its machines are kept between jobs, so what an earlier job left running
+      # is ended first, as main's jobs do there (_mac-test.yml). Then the Python of
+      # main's jobs there with what they install, set up as in _tci-wheel.yml, on PATH
+      # for the steps below. $IN is then a script that runs a command of the tests with
+      # the limit on open files that main's test script sets
+      # (.ci/pytorch/macos-test.sh): without one, `env` runs it.
+      - if: fromJSON(inputs.build).os == 'macos'
+        env:
+          PYTHON: ${{ fromJSON(inputs.build).python }}
+        run: |
+          pkill "python|conda|ninja|clang" || true
+          minor=$(cut -d. -f1,2 <<< "$PYTHON")
+          brew update
+          brew install "python@$minor"
+          VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
+          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
+          echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
+          echo "$VENV_PATH/bin" >> "$GITHUB_PATH"
+          printf '#!/bin/bash\nulimit -n 16384\nexec env "$@"\n' > "$RUNNER_TEMP/tci-in"
+          chmod +x "$RUNNER_TEMP/tci-in"
+          echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
+      # Windows: the Python of main's jobs there, then for the steps below what its
+      # activation and Visual Studio's set, as main's test script has both
+      # (.ci/pytorch/win-test-helpers/setup_pytorch_env.bat): the tests that compile
+      # need the compiler, and ninja is in a folder that the activation adds to PATH.
+      - if: fromJSON(inputs.build).os == 'windows'
+        uses: ./.github/actions/setup-win
+        with:
+          cuda-version: cpu
+      - if: fromJSON(inputs.build).os == 'windows'
+        shell: cmd
+        run: |
+          C:\Jenkins\Miniconda3\envs\py_tmp\python -c "import json, os; json.dump(dict(os.environ), open(os.environ['RUNNER_TEMP'] + '/tci-before.json', 'w'))" || exit /b 1
+          call C:\Jenkins\Miniconda3\Scripts\activate.bat C:\Jenkins\Miniconda3 || exit /b 1
+          call conda activate py_tmp || exit /b 1
+          call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          python -c "import json, os; was = json.load(open(os.environ['RUNNER_TEMP'] + '/tci-before.json')); new = {k: v for k, v in os.environ.items() if was.get(k) != v and k.isidentifier()} | {'DISTUTILS_USE_SDK': '1'}; open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(''.join(f'{k}={v}\n' for k, v in new.items()))"
+      # An entry with `docker`: its image is fetched while the build runs.
+      - if: fromJSON(inputs.environment).docker
+        env:
+          IMAGE: ${{ fromJSON(inputs.environment).docker }}
+        run: docker pull "$IMAGE"
+      # The job starts with the build, which runs meanwhile and leaves a word beside
+      # its wheel: `built` once the wheel is uploaded, or `failed` and the attempt of
+      # the run that it failed in. With python3, which every runner has: main's jobs
+      # get their id with it (.github/actions/get-workflow-job-id).
+      - timeout-minutes: 120
+        env:
+          STATE: https://gha-artifacts.s3.amazonaws.com/${{ github.repository }}/${{ github.run_id }}/${{ env.WHEEL }}-state/tci-state
+        run: |
+          python3 - <<'EOF'
+          import os, sys, time, urllib.request
+          said = None
+          while True:
+              try:
+                  state = urllib.request.urlopen(os.environ["STATE"]).read().decode().strip()
+              except OSError as error:
+                  state = f"no word yet: {error}"
+              if state != said:
+                  print(state, flush=True)
+              said = state
+              if state == "built":
+                  break
+              if state == "failed " + os.environ["GITHUB_RUN_ATTEMPT"]:
+                  sys.exit("the build failed: there is no wheel to list the tests against")
+              time.sleep(10)
+          EOF
+      # Linux only, and after the wait, since the role is for an hour: the machines of
+      # macOS and Windows have a role of their own, which reaches the wheel and the
+      # bucket of the reports, as main's jobs there use it.
+      - if: fromJSON(inputs.build).os == 'linux'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/arc
+          aws-region: us-east-1
+      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+        with:
+          name: ${{ env.WHEEL }}
+          path: dist
+          s3-bucket: gha-artifacts
+      # An entry with `docker`: AMD's runners start no container for a job, and a job has
+      # the GPUs that its pod names. As main starts one there (.github/actions/setup-rocm,
+      # _rocm-test.yml), from the public mirror of the image. The checkout is the
+      # runner's: main's test script makes it the image's user's, who runs the tests.
+      # $IN is then a script that runs a command of the tests in the container, in the
+      # environment that the image keeps for ROCm and with what GitHub sets for the job.
+      - if: fromJSON(inputs.environment).docker
+        env:
+          IMAGE: ${{ fromJSON(inputs.environment).docker }}
+        run: |
+          devices="--device /dev/dri"
+          if [ -f /etc/podinfo/gha-render-devices ]; then devices=$(cat /etc/podinfo/gha-render-devices); fi
+          # shellcheck disable=SC2086
+          docker run --detach --tty --name tci --user jenkins \
+            --device=/dev/mem --device=/dev/kfd $devices \
+            --group-add video --group-add "$(grep render /etc/group | cut -d: -f3)" --group-add daemon --group-add bin \
+            --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --shm-size=8g \
+            --ulimit stack=10485760:83886080 --ulimit core=0 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_DEFAULT_REGION \
+            -v "$GITHUB_WORKSPACE:/var/lib/jenkins/workspace" -w /var/lib/jenkins/workspace "$IMAGE"
+          docker exec tci sudo chown -R jenkins /var/lib/jenkins/workspace
+          docker exec tci bash -c '. /etc/rocm_env.sh && unset HIP_PLATFORM && env -0' | tr '\n\0' ' \n' | grep -v '^AWS_' > "$RUNNER_TEMP/tci.env"
+          env | grep -E '^(CI|GITHUB_|RUNNER_|SCCACHE_|NAME=|JOB_ID=)' >> "$RUNNER_TEMP/tci.env"
+          printf '#!/bin/bash\nexec docker exec --env-file %s tci env "$@"\n' "$RUNNER_TEMP/tci.env" > "$RUNNER_TEMP/tci-in"
+          chmod +x "$RUNNER_TEMP/tci-in"
+          echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
+      # The wheel and the packages of the entry. On Windows with uv, itself one of the
+      # packages of main's jobs there: pip takes 6 minutes for them on a machine's
+      # first job. Compiled to bytecode, as pip leaves what it installs.
+      - if: fromJSON(inputs.build).os != 'windows'
+        run: |
+          "${IN:-env}" python -m pip install dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
+      - if: fromJSON(inputs.build).os == 'windows'
+        run: |
+          python -m pip install uv
+          python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
+      # The tests of every test file: where the entry has `markers`, those that pytest's
+      # -m keeps for it.
+      - env:
+          MARKERS: ${{ fromJSON(inputs.environment).markers }}
+        run: |
+          "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci collect --markers "$MARKERS" --output tci-tests.json.gz
+      # Shards of about 20 minutes, from the times of the environment, of as many test
+      # files at a time as the entry says. shard checks the fields that a report of its
+      # tests has too (os, cpu_architecture, accelerator, device_count) against the
+      # machine. A job of the test matrix has the fields of the build and of the entry.
+      - id: plan
+        env:
+          BUILD: ${{ inputs.build }}
+          FIELDS: ${{ inputs.environment }}
+          # Git's bash on Windows rewrites an argument in which it sees a path: not these.
+          MSYS_NO_PATHCONV: 1
+        run: |
+          "${IN:-env}" python -m tools.tci shard --tests tci-tests.json.gz --times "tools/tci/times/$NAME.json" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
+          cat tci-shards >> "$GITHUB_OUTPUT"
+      - uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          name: tci-${{ env.NAME }}
+          path: tci-*.json*
+          s3-bucket: gha-artifacts
+          retention-days: 1
+          if-no-files-found: error
+      # An entry with `docker`: the checkout is the runner's again, whose last steps
+      # clean it up.
+      - if: always() && fromJSON(inputs.environment).docker
+        run: docker exec tci sudo chown -R "$(id -u)" /var/lib/jenkins/workspace
+      # macOS: the job's environment is removed, as the action of main's jobs removes
+      # its own.
+      - if: always() && fromJSON(inputs.build).os == 'macos'
+        run: |
+          if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi
+
+  test:
+    needs: collect
+    name: shard ${{ matrix.shard }} (${{ matrix.device }}${{ matrix.device_count && format(' × {0}', matrix.device_count) || '' }}${{ matrix.mode && format(', {0}', matrix.mode) || '' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # A job for each shard: the entries the plan wrote.
+        include: ${{ fromJSON(format('[{0}]', needs.collect.outputs.shards)) }}
+    runs-on: ${{ matrix.tester }}
+    # A shard is planned to take 20 minutes: a job that is not done after 30 fails, or
+    # after the minutes of an entry whose jobs take longer to get to the tests.
+    timeout-minutes: ${{ matrix.shard_timeout_minutes || 30 }}
+    container:
+      image: ${{ !matrix.docker && matrix.image || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - if: matrix.os == 'windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.symlinks true
+          git config --global core.ignorecase false
+          git config --global core.fsmonitor false
+      - if: matrix.os == 'linux'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/arc
+          aws-region: us-east-1
+      - if: matrix.os == 'linux'
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # macOS, as above.
+      - if: matrix.os == 'macos'
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: |
+          pkill "python|conda|ninja|clang" || true
+          minor=$(cut -d. -f1,2 <<< "$PYTHON")
+          brew update
+          brew install "python@$minor"
+          VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
+          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
+          echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
+          echo "$VENV_PATH/bin" >> "$GITHUB_PATH"
+          printf '#!/bin/bash\nulimit -n 16384\nexec env "$@"\n' > "$RUNNER_TEMP/tci-in"
+          chmod +x "$RUNNER_TEMP/tci-in"
+          echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
+      # Windows, as above.
+      - if: matrix.os == 'windows'
+        uses: ./.github/actions/setup-win
+        with:
+          cuda-version: cpu
+      - if: matrix.os == 'windows'
+        shell: cmd
+        run: |
+          C:\Jenkins\Miniconda3\envs\py_tmp\python -c "import json, os; json.dump(dict(os.environ), open(os.environ['RUNNER_TEMP'] + '/tci-before.json', 'w'))" || exit /b 1
+          call C:\Jenkins\Miniconda3\Scripts\activate.bat C:\Jenkins\Miniconda3 || exit /b 1
+          call conda activate py_tmp || exit /b 1
+          call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          python -c "import json, os; was = json.load(open(os.environ['RUNNER_TEMP'] + '/tci-before.json')); new = {k: v for k, v in os.environ.items() if was.get(k) != v and k.isidentifier()} | {'DISTUTILS_USE_SDK': '1'}; open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(''.join(f'{k}={v}\n' for k, v in new.items()))"
+      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+        with:
+          name: ${{ env.WHEEL }}
+          path: dist
+          s3-bucket: gha-artifacts
+      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+        with:
+          name: tci-${{ env.NAME }}
+          s3-bucket: gha-artifacts
+      # The job's id, by which the reports of the tests name the job. It is
+      # job.check_run_id, written so that the actionlint pinned here (1.7.7) accepts it.
+      - run: echo "JOB_ID=${{ fromJSON(toJSON(job)).check_run_id }}" >> "$GITHUB_ENV"
+      # An entry with `docker`, as above.
+      - if: matrix.docker
+        env:
+          IMAGE: ${{ matrix.docker }}
+        run: |
+          devices="--device /dev/dri"
+          if [ -f /etc/podinfo/gha-render-devices ]; then devices=$(cat /etc/podinfo/gha-render-devices); fi
+          # shellcheck disable=SC2086
+          docker run --detach --tty --name tci --user jenkins \
+            --device=/dev/mem --device=/dev/kfd $devices \
+            --group-add video --group-add "$(grep render /etc/group | cut -d: -f3)" --group-add daemon --group-add bin \
+            --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --shm-size=8g \
+            --ulimit stack=10485760:83886080 --ulimit core=0 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_DEFAULT_REGION \
+            -v "$GITHUB_WORKSPACE:/var/lib/jenkins/workspace" -w /var/lib/jenkins/workspace "$IMAGE"
+          docker exec tci sudo chown -R jenkins /var/lib/jenkins/workspace
+          docker exec tci bash -c '. /etc/rocm_env.sh && unset HIP_PLATFORM && env -0' | tr '\n\0' ' \n' | grep -v '^AWS_' > "$RUNNER_TEMP/tci.env"
+          env | grep -E '^(CI|GITHUB_|RUNNER_|SCCACHE_|NAME=|JOB_ID=)' >> "$RUNNER_TEMP/tci.env"
+          printf '#!/bin/bash\nexec docker exec --env-file %s tci env "$@"\n' "$RUNNER_TEMP/tci.env" > "$RUNNER_TEMP/tci-in"
+          chmod +x "$RUNNER_TEMP/tci-in"
+          echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
+      # As above.
+      - if: matrix.os != 'windows'
+        run: |
+          "${IN:-env}" python -m pip install dist/*.whl ${{ matrix.test_packages }}
+      - if: matrix.os == 'windows'
+        run: |
+          python -m pip install uv
+          python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ matrix.test_packages }}
+      # The test files of this shard, as many at a time as the plan has for it. Each
+      # writes a report of its test runs to test/torchci-reports.
+      - run: |
+          "${IN:-env}" ${{ matrix.variables }} python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
+      # The reports, also of a shard that failed, under the key the test pages of the HUD
+      # are filled from: https://hud.pytorch.org/tests/pytorch/pytorch/commit/<sha>
+      - if: always()
+        uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          path: test/torchci-reports/*.report.jsonl
+          s3-bucket: gha-artifacts
+          s3-prefix: torchci-reports/${{ github.repository }}/${{ github.run_id }}/${{ env.JOB_ID }}
+          retention-days: 14
+          if-no-files-found: error
+      - if: always() && matrix.docker
+        run: docker exec tci sudo chown -R "$(id -u)" /var/lib/jenkins/workspace
+      # macOS, as above.
+      - if: always() && matrix.os == 'macos'
+        run: |
+          if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi

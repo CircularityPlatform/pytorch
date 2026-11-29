@@ -7,17 +7,440 @@ on:
   pull_request:
     paths:
       - .github/workflows/experimental-unstable.yml
+      - .github/workflows/_tci-wheel.yml
+      - .github/workflows/_tci-environment.yml
+  push:
+    branches:
+      - jathu/**
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' }}
   cancel-in-progress: true
 
 permissions:
+  id-token: write
   contents: read
 
 jobs:
-  placeholder:
+  wheel:
     if: github.repository_owner == 'pytorch'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo ok
+    name: ${{ matrix.os }}:${{ matrix.cpu_architecture }}${{ matrix.accelerator && format(':{0}', matrix.accelerator) || '' }}${{ matrix.python_version && format(':py{0}', matrix.python_version) || '' }}${{ matrix.variant && format(':{0}', matrix.variant) || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every environment, once. What is built: torch for each operating system and
+        # architecture, and for an accelerator or a version of Python that has a wheel of
+        # its own. Under `tests`, what is tested against it: the tests of a kind of machine
+        # each, and where an entry has a `mode`, run that way. A test file's marks say
+        # which tests a machine has: `variables` and `markers` choose by them.
+        include:
+          # +==============================================================================+
+          # |  BUILD + TEST                                                                |
+          # +==============================================================================+
+          - os: linux
+            cpu_architecture: x86_64
+            # With CUDA: the tests of the CPU run against the same wheel. The tag ends
+            # in the hash of .ci/docker: git rev-parse HEAD:.ci/docker
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-b49920099bc234f0197919581fdcdff8bcb37863
+            # Without a GPU: the build needs none.
+            builder: mt-l-x86iavx512-48-384
+            # The numpy of main's build, and libclang for the bindings of CUPTI that the
+            # build generates.
+            packages: numpy==2.0.2 libclang
+            # What .ci/pytorch/build.sh sets for this build on main, with the 24
+            # FlashAttention compiles at a time that it has on this type of runner:
+            # with its default of 2 they take 8 of the build's 15 minutes. The compiler
+            # cache hits only with the compiler and flags of the builds on main.
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              TORCH_CUDA_ARCH_LIST="7.5 8.9"
+              USE_FBGEMM=0
+              FLASH_ATTENTION_MAX_JOBS=24
+              MAX_JOBS=$(($(nproc) - 1))
+              LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+            tests:
+              - device: cpu
+                # Where the tests are listed: a machine with many CPUs.
+                collector: mt-l-x86iavx512-48-384
+                # The type of runner whose test times the environment's file of
+                # tools/tci/times holds.
+                tester: mt-l-x86iavx512-16-128
+                # What the tests of test/onnx import, in the versions of the image
+                # of main's onnx job (.ci/docker/common/install_onnx.sh): the image
+                # of the build has neither.
+                test_packages: transformers==4.36.2 onnxruntime==1.28.0
+              - device: cuda
+                # The testers' type of GPU: a test file lists the tests that the GPU it
+                # sees can run, with their serial marks, and an L4 has tests that a T4
+                # lacks. The container gets the GPU without main's `--gpus all`, which
+                # these runners ignore.
+                collector: mt-l-x86aavx2-11-41-l4
+                tester: mt-l-x86aavx2-11-41-l4
+                # What .ci/pytorch/test.sh sets for its tests on main: one GPU, the
+                # tests of a device for CUDA only, and none of the classes that need no
+                # device (hw_classification GENERIC): the tests of the CPU have those.
+                variables: >-
+                  CUDA_VISIBLE_DEVICES=0
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+                # A pytest -m expression: the tests it keeps are listed. Not those that
+                # start a process for each of several GPUs (the mark `multigpu` of
+                # test/conftest.py): the next entry has them.
+                markers: not multigpu
+              - device: cuda
+                # Four GPUs, as main's `distributed` jobs have. The number is part of the
+                # entry's name, and `shard` checks it against the machine.
+                device_count: 4
+                collector: mt-l-x86iavx512-45-172-t4-4
+                tester: mt-l-x86iavx512-45-172-t4-4
+                markers: multigpu
+                # As above with every GPU, and the limit .ci/pytorch/test.sh sets for
+                # test_nvshmem.py.
+                variables: >-
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+                  NVSHMEM_MAX_TEAMS=512
+          - os: linux
+            cpu_architecture: x86_64
+            # The wheel for Python 3.13, without CUDA: main's build for the dynamo jobs of
+            # a pull request, in the only image with that Python. The version is part of
+            # the names of its jobs and of its wheel, and `shard` checks it against the
+            # machine.
+            python_version: "3.13"
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-py3.13-clang21-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            # What .ci/pytorch/build.sh sets for this build on main, but for the benchmark
+            # of the static runtime, which only a C++ test of main uses.
+            flags: >-
+              CC=clang
+              CXX=clang++
+              WERROR=1
+              CMAKE_PREFIX_PATH=$(python -c 'import sys; print(sys.prefix)')
+            tests:
+              - device: cpu
+                # The tests of the CPU, each with dynamo around it: main's `dynamo_wrapped`
+                # jobs. Part of the entry's name, like the device. With Python 3.13 they
+                # have the copies of CPython's own tests (test/cpython/v3_13), which exist
+                # for that version only and are listed with the rest, as on main.
+                mode: dynamo
+                collector: mt-l-x86iavx512-48-384
+                # Where main runs these tests.
+                tester: mt-l-x86iavx512-8-64
+                # What test/run_test.py sets for them on main: dynamo around every test.
+                # A test that is skipped with dynamo is not listed, and dynamo's own
+                # test files return before they list any (torch/_dynamo/test_case.py).
+                variables: PYTORCH_TEST_WITH_DYNAMO=1
+                # Not the folders that main's script leaves out of these tests
+                # (.ci/pytorch/test.sh), nor test/onnx, which only its onnx job runs.
+                # The two files that the script leaves out skip themselves with dynamo.
+                markers: not distributed and not export and not inductor and not onnx
+          - os: linux
+            cpu_architecture: x86_64
+            # The wheel for AMD's GPUs: part of the names of its jobs and of its wheel.
+            accelerator: rocm
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            # What .ci/pytorch/build.sh sets for this build on main (trunk.yml: for the
+            # MI350 only), but for the benchmark of the static runtime.
+            flags: >-
+              PYTORCH_ROCM_ARCH=gfx950
+              MAX_JOBS=$(($(nproc) - 1))
+              CMAKE_PREFIX_PATH=$(python -c 'import sys; print(sys.prefix)')
+              CMAKE_C_COMPILER_LAUNCHER=$(command -v sccache)
+              CMAKE_CXX_COMPILER_LAUNCHER=$(command -v sccache)
+              CMAKE_HIP_COMPILER_LAUNCHER=$(command -v sccache)
+              HIP_CLANG_LAUNCHER=$(command -v sccache)
+            tests:
+              - device: rocm
+                # AMD's runners start no container for a job: the job starts this one
+                # itself, the public mirror of the image above.
+                docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
+                collector: linux.rocm.gpu.mi350.dpx.1
+                tester: linux.rocm.gpu.mi350.dpx.1
+                # Minutes a shard's job may take (30 where the entry has none). A job
+                # here pulls the image first, which takes main's jobs 3 to 4 minutes.
+                shard_timeout_minutes: 35
+                # Test files a shard runs at a time (3 where the entry has none). One, as
+                # on main: there a process has the GPU to itself.
+                at_once: 1
+                # What .ci/pytorch/test.sh and _rocm-test.yml set for these tests on
+                # main: one GPU, and a bound on inductor's compile workers, of which a
+                # test process would start 32 on that GPU.
+                variables: >-
+                  PYTORCH_TEST_WITH_ROCM=1
+                  HIP_VISIBLE_DEVICES=0
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+                  HSA_ENABLE_IPC_MODE_LEGACY=1
+                  TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT=300
+                  TORCHINDUCTOR_COMPILE_THREADS=16
+                markers: not multigpu
+              - device: rocm
+                # Two GPUs, as main's `distributed` jobs for ROCm have.
+                device_count: 2
+                docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
+                collector: linux.rocm.gpu.mi350.dpx.2
+                tester: linux.rocm.gpu.mi350.dpx.2
+                shard_timeout_minutes: 35
+                markers: multigpu
+                # As above with every GPU.
+                variables: >-
+                  PYTORCH_TEST_WITH_ROCM=1
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+                  HSA_ENABLE_IPC_MODE_LEGACY=1
+                  TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT=300
+                  TORCHINDUCTOR_COMPILE_THREADS=16
+          - os: macos
+            cpu_architecture: aarch64
+            # No image: the build and the tests run on the machine, with the Python
+            # that main's jobs set up there (trunk.yml: "to match the one pre-installed
+            # in the m1 runners").
+            python: 3.12.7
+            builder: macos-m1-stable
+            # What .ci/pytorch/macos-build.sh sets for this build on main, under the key
+            # of main's builds there in the compiler cache (the name of their workflow).
+            flags: >-
+              MACOSX_DEPLOYMENT_TARGET=14.0
+              CC=clang
+              CXX=clang++
+              USE_DISTRIBUTED=0
+              USE_OPENMP=1
+              WERROR=1
+              BUILD_TEST=OFF
+              SCCACHE_S3_KEY_PREFIX=trunk
+            tests:
+              - device: cpu
+                # The M1 machines, where main runs its tests of the CPU on macOS.
+                collector: macos-m1-stable
+                tester: macos-m1-stable
+                # The tests of a device for the CPU only and none of the classes for MPS
+                # (hw_classification MPS): the next entry has those. The rest is what
+                # .ci/pytorch/macos-test.sh sets on main, for the tests that compile.
+                variables: >-
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=cpu
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=MPS
+                  MACOSX_DEPLOYMENT_TARGET=14.0
+                  CC=clang
+                  CXX=clang++
+                # As main's jobs on macOS, whose runner leaves out the tests of
+                # test/distributed and of test/onnx: test/conftest.py marks them
+                # `distributed` and `onnx`.
+                markers: not distributed and not onnx
+              - device: mps
+                # The M2 machines, where main runs its tests of MPS.
+                collector: macos-m2-26
+                tester: macos-m2-26
+                # The tests of a device for MPS only, and none of the classes that need
+                # no device or are for another.
+                variables: >-
+                  PYTORCH_TESTING_DEVICE_ONLY_FOR=mps
+                  PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC,CPU,CUDA,XPU
+                  MACOSX_DEPLOYMENT_TARGET=14.0
+                  CC=clang
+                  CXX=clang++
+                # As above.
+                markers: not distributed and not onnx
+          - os: windows
+            cpu_architecture: x86_64
+            # No image either. A job there has a system disk that was just restored from
+            # the image of its machines, on a new machine and on a kept one: nothing of an
+            # earlier job is on it, and a job cleans nothing up.
+            # 48 CPUs and 96 GB, where main builds its wheels for Windows: torch_cpu.dll
+            # links there in half the time it takes on the 16 CPUs of main's build.
+            builder: windows.12xlarge
+            # What main gives .ci/pytorch/win-build.sh for its build without CUDA
+            # (_win-build.yml), with the compiler cache of the builds there under their key.
+            # But for the compiles at a time: main's 8 are for the 32 GB of its machines,
+            # here all CPUs but two, as in main's wheel build on this type.
+            flags: >-
+              BUILD_ENVIRONMENT=win-vs2022-cpu-py3
+              PYTHON_VERSION=3.11
+              CUDA_VERSION=cpu
+              USE_CUDA=0
+              VC_PRODUCT=BuildTools
+              VC_YEAR=2022
+              MAX_JOBS=$((NUMBER_OF_PROCESSORS - 2))
+              AWS_DEFAULT_REGION=us-east-1
+              SCCACHE_BUCKET=ossci-compiler-cache
+              SCCACHE_S3_KEY_PREFIX=trunk
+            tests:
+              - device: cpu
+                # 48 CPUs, three times a tester's: Windows has no fork, so a process of
+                # its own lists each test file and imports torch for it, as many at a
+                # time as there are CPUs.
+                collector: windows.12xlarge
+                tester: windows.4xlarge.nonephemeral
+                # A job here sets Python up and installs the packages below before its
+                # first test, on a disk that is slow at first.
+                shard_timeout_minutes: 45
+                # What main's test jobs there install into the Python they set up.
+                test_packages: -r .ci/docker/requirements-ci.txt
+                # As main's jobs on Windows, whose runner leaves out the same two
+                # folders as on macOS.
+                markers: not distributed and not onnx
+          # +==============================================================================+
+          # |  BUILD ONLY                                                                  |
+          # +==============================================================================+
+          # The wheels below have no `tests`: main builds them in pull.yml and trunk.yml and
+          # tests them in no job there, and so they are built here and no more. `variant`
+          # says what sets a wheel apart from those above, in the names of its jobs. Each
+          # in main's image for it, with what .ci/pytorch/build.sh sets for it on main (but
+          # for the benchmark of the static runtime in its builds without CUDA), on the
+          # type of builder of the wheels above and with their 24 FlashAttention compiles
+          # at a time.
+          - os: linux
+            cpu_architecture: x86_64
+            # Without CUDA, and without a header for each operator (ATen/ops is not
+            # generated). pull.yml: `linux-jammy-py3.11-gcc11-no-ops`.
+            variant: cpu-no-ops
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-py3.11-clang21-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              USE_PER_OPERATOR_HEADERS=0
+          - os: linux
+            cpu_architecture: x86_64
+            # Without CUDA, in debug mode. trunk.yml:
+            # `linux-jammy-py3.11-gcc11-full-debug-build-only`.
+            variant: cpu-debug
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-py3.11-clang21-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              CMAKE_BUILD_TYPE=Debug
+          - os: linux
+            cpu_architecture: x86_64
+            # With CUDA as the first wheel above, without a header for each operator.
+            # trunk.yml: `linux-jammy-cuda13.2-py3.11-gcc11-no-ops`.
+            variant: cuda-no-ops
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2 libclang
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              TORCH_CUDA_ARCH_LIST="7.5 8.9"
+              USE_FBGEMM=0
+              FLASH_ATTENTION_MAX_JOBS=24
+              MAX_JOBS=$(($(nproc) - 1))
+              LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+              USE_PER_OPERATOR_HEADERS=0
+          - os: linux
+            cpu_architecture: x86_64
+            # CUDA 12.6, for the H100 alone (compute capability 9.0): main builds nothing
+            # else against CUDA 12. trunk.yml:
+            # `linux-jammy-cuda12.6-py3.11-gcc11-sm90-build-only`.
+            variant: cuda12.6
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda12.6-cudnn9-py3.11-gcc11-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2 libclang
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              TORCH_CUDA_ARCH_LIST=9.0
+              FLASH_ATTENTION_MAX_JOBS=24
+              MAX_JOBS=$(($(nproc) - 1))
+              LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+          - os: linux
+            cpu_architecture: x86_64
+            # CUDA with clang 20 in place of gcc. CXX is the compiler itself: for this build
+            # main removes the stub that the image has for clang++, which runs it through
+            # the compiler cache. pull.yml: `linux-jammy-cuda13.2-cudnn9-py3.11-clang20`.
+            variant: cuda-clang
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3.11-clang20-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2 libclang
+            flags: >-
+              CC=clang
+              CXX=/usr/bin/clang++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              TORCH_CUDA_ARCH_LIST="7.5 8.0"
+              USE_FBGEMM=0
+              FLASH_ATTENTION_MAX_JOBS=24
+              MAX_JOBS=$(($(nproc) - 1))
+              LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+          - os: linux
+            cpu_architecture: x86_64
+            # CUDA for the A100 alone (compute capability 8.0), in the image of the
+            # benchmarks: the wheel of main's inductor workflows. trunk.yml:
+            # `inductor-build-cuda132`.
+            variant: cuda-sm80
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-inductor-benchmarks-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            packages: numpy==2.0.2 libclang
+            flags: >-
+              CC=gcc
+              CXX=g++
+              CMAKE_PREFIX_PATH=/opt/python-3.11-venv
+              WERROR=1
+              TORCH_CUDA_ARCH_LIST=8.0
+              USE_FBGEMM=0
+              FLASH_ATTENTION_MAX_JOBS=24
+              MAX_JOBS=$(($(nproc) - 1))
+              LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+          - os: linux
+            cpu_architecture: x86_64
+            # The wheel for Intel's GPUs. pull.yml: `linux-noble-xpu-n-py3.11`.
+            accelerator: xpu
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-noble-xpu-n-py3-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            flags: >-
+              USE_XCCL=1
+              USE_MPI=0
+              USE_STATIC_MKL=1
+              TORCH_XPU_ARCH_LIST=pvc
+              CMAKE_PREFIX_PATH=$(python -c 'import sys; print(sys.prefix)')
+          - os: linux
+            cpu_architecture: x86_64
+            # The wheel for AMD's GPUs again, for four kinds of GPU and in another image:
+            # main builds it for a pull request and tests nothing against it. pull.yml:
+            # `linux-jammy-rocm-py3.11`.
+            accelerator: rocm
+            variant: multi-gfx
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-rocm-n-py3-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-x86iavx512-48-384
+            flags: >-
+              PYTORCH_ROCM_ARCH="gfx90a;gfx942;gfx950;gfx1100"
+              MAX_JOBS=$(($(nproc) - 1))
+              CMAKE_PREFIX_PATH=$(python -c 'import sys; print(sys.prefix)')
+              CMAKE_C_COMPILER_LAUNCHER=$(command -v sccache)
+              CMAKE_CXX_COMPILER_LAUNCHER=$(command -v sccache)
+              CMAKE_HIP_COMPILER_LAUNCHER=$(command -v sccache)
+              HIP_CLANG_LAUNCHER=$(command -v sccache)
+          - os: linux
+            cpu_architecture: aarch64
+            # For ARM, with clang, on main's type of builder for it. pull.yml:
+            # `linux-jammy-aarch64-py3.11-clang21`.
+            variant: clang
+            image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-aarch64-py3.11-clang21-b49920099bc234f0197919581fdcdff8bcb37863
+            builder: mt-l-arm64g4-16-62
+            packages: numpy==2.0.2
+            flags: >-
+              CC=clang
+              CXX=clang++
+              WERROR=1
+              USE_MKLDNN=1
+              USE_MKLDNN_ACL=1
+              ACL_ROOT_DIR=/acl
+    # A build, then the tests of each of its environments. A call for each build, so
+    # that the tests of a build start when it is done, whatever the others do.
+    uses: ./.github/workflows/_tci-wheel.yml
+    with:
+      build: ${{ toJSON(matrix) }}

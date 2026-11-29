@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.distributed.algorithms._quantization.quantization as quant
 from torch.distributed.algorithms._quantization.quantization import DQuantType
 from torch.testing._internal.common_distributed import (
+    default_backend_env,
     init_multigpu_helper,
     MultiProcContinuousTest,
     requires_accelerator_dist_backend,
@@ -20,6 +21,7 @@ from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
     _snapshot_fp32_precision,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TEST_WITH_DEV_DBG_ASAN,
     TEST_XPU,
@@ -37,6 +39,11 @@ _BFP16_XPU_SKIP_MSG = (
 
 
 _PRIOR_FP32_PRECISION: tuple[str, ...] | None = None
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def setUpModule():
@@ -84,6 +91,7 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
+default_backend_env()
 BACKEND = os.environ["BACKEND"]
 ACCELERATOR_BACKEND = dist.get_default_backend_for_device(device_type)
 if BACKEND in ("gloo", "nccl", "xccl"):
