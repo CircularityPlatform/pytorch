@@ -658,10 +658,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
     def get_event_pairs_min_timing(
         self: Self, event_pairs: list[tuple[Any, Any]]
     ) -> float:
-        """Get the minimum positive timing, in milliseconds, for a group of event pairs."""
-        # GPU event timers (e.g. HIP on Windows) can report non-positive elapsed
-        # times; drop them so a bogus sample cannot win an autotune ranking.
+        """Get the minimum timing, in milliseconds, for a group of event pairs."""
         timings = [start.elapsed_time(end) for start, end in event_pairs]
+        if not (torch._utils.IS_WINDOWS and torch.version.hip):
+            return min(timings)
+        # HIP event timers on Windows can report non-positive elapsed times;
+        # drop them so a bogus sample cannot win an autotune ranking.
         return min((t for t in timings if t > 0), default=float("inf"))
 
     @may_distort_benchmarking_result

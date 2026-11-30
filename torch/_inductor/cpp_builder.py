@@ -31,6 +31,7 @@ from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
 from torch._inductor.cpu_vec_isa import invalid_vec_isa, VecISA
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._utils import normalize_path_separator
 from torch.torch_version import TorchVersion
 from torch.utils._ordered_set import OrderedSet
 
@@ -826,12 +827,6 @@ def _run_compile_cmd(cmd_line: str, cwd: str) -> None:
 def run_compile_cmd(cmd_line: str, cwd: str) -> None:
     with dynamo_timed("compile_file"):
         _run_compile_cmd(cmd_line, cwd)
-
-
-def normalize_path_separator(orig_path: str) -> str:
-    if _IS_WINDOWS:
-        return orig_path.replace(os.sep, "/")
-    return orig_path
 
 
 class BuildOptionsBase:

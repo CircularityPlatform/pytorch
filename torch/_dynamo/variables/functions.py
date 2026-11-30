@@ -46,7 +46,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
-from torch._utils import _to_posix_separators
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -579,7 +579,7 @@ class BaseUserFunctionVariable(VariableTracker):
     ) -> VariableTracker:
         # Ignore patch_track_step_called from torch/optim/lr_scheduler.py - it just patches
         # the optimizer.step method and we don't need to trace it
-        if self.get_name() == "patch_track_step_called" and _to_posix_separators(
+        if self.get_name() == "patch_track_step_called" and normalize_path_separator(
             self.get_filename()
         ).endswith("torch/optim/lr_scheduler.py"):
             return ConstantVariable.create(None)
@@ -732,7 +732,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
         filename = self.get_filename()
         if any(
-            _to_posix_separators(filename).startswith(d)
+            normalize_path_separator(filename).startswith(d)
             for d in BUILTIN_INLINE_WHEN_CALLED
         ):
             return False

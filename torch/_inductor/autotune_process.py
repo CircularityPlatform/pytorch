@@ -39,7 +39,7 @@ from torch._inductor.codecache import (
     XPUCodeCache,
 )
 from torch._inductor.compile_worker.timer import Timer
-from torch._inductor.compile_worker.utils import popen_pass_fds, wait_readable_win32
+from torch._inductor.compile_worker.utils import popen_pass_fds
 from torch._inductor.utils import (
     apply_subprocess_env,
     clear_caches,
@@ -183,6 +183,23 @@ class TuningProcess:
     def recv(read_pipe: IO[bytes]) -> Any:
         return pickle.load(read_pipe)
 
+    @staticmethod
+    def read_results(
+        read_pipe: IO[bytes], results: queue.Queue[tuple[Any, Exception | None]]
+    ) -> None:
+        """
+        Reader thread for Windows, where select() only supports sockets. It owns
+        read_pipe and exits on EOF, i.e. once the subprocess is gone.
+        """
+        with read_pipe:
+            while True:
+                try:
+                    result, _ = TuningProcess.recv(read_pipe)
+                except Exception as e:
+                    results.put((None, e))
+                    return
+                results.put((result, None))
+
     def __init__(self, device: int | None):
         self.device = device
         self.start()
@@ -199,7 +216,14 @@ class TuningProcess:
         self.read_pipe = os.fdopen(read_fd, "rb")
 
         self.selector = selectors.DefaultSelector()
-        if not IS_WINDOWS:
+        self.results: queue.Queue[tuple[Any, Exception | None]] = queue.Queue()
+        if IS_WINDOWS:
+            threading.Thread(
+                target=TuningProcess.read_results,
+                args=(self.read_pipe, self.results),
+                daemon=True,
+            ).start()
+        else:
             self.selector.register(self.read_pipe, selectors.EVENT_READ)
 
         child_fds, popen_kwargs = popen_pass_fds((subproc_read_fd, subproc_write_fd))
@@ -255,12 +279,20 @@ class TuningProcess:
         """
         try:
             if IS_WINDOWS:
-                ready = wait_readable_win32(self.read_pipe, timeout)
+                try:
+                    result, error = self.results.get(timeout=timeout)
+                except queue.Empty:
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    ) from None
+                if error is not None:
+                    raise error
             else:
-                ready = bool(self.selector.select(timeout))
-            if not ready:
-                raise TimeoutError(f"Timeout in autotune subprocess {self.process.pid}")
-            result, _ = TuningProcess.recv(self.read_pipe)
+                if not self.selector.select(timeout):
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    )
+                result, _ = TuningProcess.recv(self.read_pipe)
         except TimeoutError:
             self.kill()
             raise
@@ -301,7 +333,10 @@ class TuningProcess:
         Close resources.
         """
         self.selector.close()
-        self.read_pipe.close()
+        if not IS_WINDOWS:
+            # On Windows the reader thread closes it; closing here would block
+            # until its pending read returns.
+            self.read_pipe.close()
         self.write_pipe.close()
         self.running = False
 

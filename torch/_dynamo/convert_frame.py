@@ -64,7 +64,7 @@ from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch._higher_order_ops.utils import _in_hop_compile
 from torch._logging import structured
-from torch._utils import _to_posix_separators
+from torch._utils import normalize_path_separator
 from torch._utils_internal import (
     compile_time_strobelight_meta,
     maybe_upload_prof_stats_to_manifold,
@@ -2729,7 +2729,7 @@ class CatchErrorsWrapper:
         if (
             frame.f_code.co_filename == "<string>" and frame.f_code.co_name == "__new__"
         ) or (
-            _to_posix_separators(frame.f_code.co_filename).endswith(
+            normalize_path_separator(frame.f_code.co_filename).endswith(
                 "collections/__init__.py"
             )
             and frame.f_code.co_name == "_make"

@@ -4,8 +4,8 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from threading import Thread
-from time import monotonic, sleep
-from typing import Any, IO
+from time import sleep
+from typing import Any
 
 from torch._inductor.compile_worker import watchdog
 
@@ -38,27 +38,6 @@ def fd_from_parent(value: int) -> int:
         os.set_handle_inheritable(value, False)
         return msvcrt.open_osfhandle(value, 0)
     return value
-
-
-def wait_readable_win32(pipe: IO[bytes], timeout: float) -> bool:
-    """Wait for data or EOF on a pipe; Windows select() only supports sockets."""
-    if sys.platform == "win32":
-        import _winapi
-        import msvcrt
-
-        handle = msvcrt.get_osfhandle(pipe.fileno())
-        deadline = monotonic() + timeout
-        while True:
-            try:
-                available, _ = _winapi.PeekNamedPipe(handle, 0)
-            except OSError:
-                return True  # broken pipe: a read returns EOF
-            if available:
-                return True
-            if monotonic() >= deadline:
-                return False
-            sleep(0.001)
-    raise NotImplementedError("wait_readable_win32 is only supported on Windows")
 
 
 def parent_process_gone(orig_ppid: int) -> bool:
