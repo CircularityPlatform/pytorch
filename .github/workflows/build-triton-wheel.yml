@@ -95,6 +95,15 @@ jobs:
     with:
       device: "xpu"
 
+  build-wheel-win-rocm:
+    # The selector also applies the [no-ci] gate to this fixed runner.
+    if: github.repository_owner == 'pytorch'
+    needs: select-runner
+    uses: ./.github/workflows/_build-triton-wheel-windows.yml
+    secrets: inherit
+    with:
+      device: "rocm"
+
   # One upload job per published package, each gated only on its own builds.
   upload-wheel-triton:
     needs: [build-wheel-cuda, build-wheel-aarch64]
@@ -108,7 +117,7 @@ jobs:
       extra_artifact_pattern: triton-wheel-*-aarch64-manylinux_2_28_x86_64
 
   upload-wheel-rocm:
-    needs: [build-wheel-rocm, build-wheel-win]
+    needs: [build-wheel-rocm, build-wheel-win-rocm]
     permissions:
       id-token: write
       contents: read
