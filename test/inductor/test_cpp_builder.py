@@ -125,6 +125,7 @@ class TestGetCppCompilerWindows(TestCase):
 
         with (
             mock.patch.object(cpp_builder, "_IS_WINDOWS", True),
+            mock.patch.object(torch._utils, "IS_WINDOWS", True),
             mock.patch.object(cpp_builder.os, "sep", "\\"),
             mock.patch.object(torch.version, "hip", hip),
             mock.patch.object(cpp_builder, "check_compiler_exist_windows"),
