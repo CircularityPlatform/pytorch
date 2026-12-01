@@ -1,11 +1,21 @@
 # Owner(s): ["module: inductor"]
 
+from unittest import mock
+
 import sympy
 
 import torch
+from torch._inductor import config
 from torch._inductor.codegen.block_analysis import BlockPatternMatcher
+from torch._inductor.codegen.simd import SIMDScheduling
+from torch._inductor.debug import DebugContext
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import sympy_dot
 from torch._inductor.virtualized import V
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -142,6 +152,64 @@ class BlockAnalysisTest(TestCase):
                             sizevars.remove_precomputed_replacements(actual_expr),
                         )
                     )
+
+    @parametrize("constant_padding", [False, True])
+    def test_nd_tilings_dynamic_padded_affine_indices(self, constant_padding: bool):
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        base = fake_mode.from_tensor(
+            torch.empty((2, 10, 9, 11), dtype=torch.bfloat16, device="cpu"),
+            static_shapes=False,
+        )
+        with fake_mode:
+            _, depth, height, width = base.shape
+            padded_width = width + 2 if constant_padding else 32 * ((width + 31) // 32)
+            padded = torch.empty_strided(
+                base.shape,
+                (depth * height * padded_width, height * padded_width, padded_width, 1),
+                dtype=base.dtype,
+                device="cpu",
+            )
+            # Center-window load pattern from max_pool3d(kernel_size=(3, 2, 3)).
+            value = padded[:, ::3, ::2, ::3]
+            # The base input binds size symbols used by the sliced view.
+            module = make_fx(lambda base, value: value * 2, tracing_mode="fake")(
+                base, value
+            )
+        pointwise_sizes = [dim.node.expr for dim in value.shape]
+        with (
+            config.patch("triton.max_tiles", 3),
+            V.set_fake_mode(fake_mode),
+        ):
+            graph = GraphLowering(
+                module, example_inputs=[base, value], shape_env=fake_mode.shape_env
+            )
+            with V.set_graph_handler(graph), DebugContext():
+                graph.run(base, value)
+                graph._update_scheduler()
+                node = graph.scheduler.nodes[0]
+                read = next(
+                    dep for dep in node.read_writes.reads if isinstance(dep, MemoryDep)
+                )
+                self.assertEqual(len(read.ranges), 4)
+                if not constant_padding:
+                    self.assertTrue(read.index.has(FloorDiv))
+                with mock.patch.object(
+                    BlockPatternMatcher,
+                    "match_mod_div_block_expr",
+                    side_effect=AssertionError(
+                        "Affine indexing unnecessarily invoked modular block matching"
+                    ),
+                ):
+                    tilings = SIMDScheduling.get_nd_tilings(
+                        [node], sympy.prod(pointwise_sizes), sympy.S.One
+                    )
+                channels, depth, height, width = pointwise_sizes
+                self.assertEqual(
+                    tilings[0],
+                    SIMDScheduling.create_tiling(
+                        [channels * depth, height, width], [sympy.S.One]
+                    ),
+                )
 
 
 if __name__ == "__main__":

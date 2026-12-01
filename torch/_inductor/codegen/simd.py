@@ -6101,6 +6101,14 @@ class SIMDScheduling(BaseScheduling):
             for var, numel in var_ranges:
                 index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
 
+                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
+                if (
+                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
+                    is not None
+                ):
+                    tiling.append(numel)
+                    continue
+
                 # Heuristic to bound the maximum dimensionality of the block.
                 num_dims = max(
                     2,
