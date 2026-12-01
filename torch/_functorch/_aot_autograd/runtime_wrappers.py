@@ -2405,8 +2405,13 @@ def merge_view_inputs(
                         f"Aliased inputs share storage but have different autograd ._base tensors: "
                         f"{_format_input(i)} and {_format_input(j)} have ._base fields that point to different tensors."
                     )
+            # In an inference graph there is no autograd graph to preserve, so a
+            # view with ._base=None that shares storage with the others (e.g.
+            # an expand returned by Inductor next to a no-op view that kept
+            # ._base, #205159) is fine: it is regenerated from synthetic_base
+            # with as_strided, just like in the storage-only case above.
             for alias in aliases_with_none_bases:
-                if alias is not synthetic_base:
+                if not is_inference and alias is not synthetic_base:
                     none_base_indices = [
                         _format_input(k)
                         for k in aliased_input_indices

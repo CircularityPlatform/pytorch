@@ -3954,24 +3954,33 @@ def forward(self, arg0_1, arg1_1):
             """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have different autograd ._base tensors: input 0 (a) and input 1 (b) have ._base fields that point to different tensors.""",
         )
 
-    def test_merge_view_inputs_error_mixed_base_states(self):
-        # Inference mode (no requires_grad) skips site-1, reaching site-3.
+    def test_merge_view_inputs_mixed_base_states_inference(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # Without gradients, aliased inputs where only some have ._base set
+        # (a backend may return an alias with ._base=None next to one that kept
+        # it) are merged into a synthetic base instead of raising. Inference
+        # mode (no requires_grad) skips the differentiable-views check.
         def make_inputs():
             x = torch.randn(10)
             v1 = x[0:5]  # _base = x
             v2 = torch.empty(5)
             v2.set_(x.untyped_storage(), 0, (5,), (1,))  # _base=None
-            return [v1, v2]
+            return [x, v1, v2]
 
         def fn(a, b):
             a.mul_(2)
             return a + b
 
-        self._check_merge_view_inputs_error(
-            fn,
-            make_inputs,
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 0 (a)'] have ._base set, while ['input 1 (b)'] have ._base=None (and are not the synthetic base).""",
-        )
+        x_ref, a_ref, b_ref = make_inputs()
+        x_ref.copy_(torch.arange(10.0))
+        out_ref = fn(a_ref, b_ref)
+
+        torch._dynamo.reset()
+        x, a, b = make_inputs()
+        x.copy_(torch.arange(10.0))
+        out = torch.compile(fn, backend="aot_eager")(a, b)
+        self.assertEqual(out, out_ref)
+        self.assertEqual(x, x_ref)
 
     def test_output_aliases_multiple_inputs_get_correct_one(self):
         # a and b are aliased, but have different shapes
