@@ -2668,6 +2668,25 @@ for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
     )
 
 
+@register_decomposition(inductor_prims.cudnn_batch_norm)
+def cudnn_batch_norm(
+    input, weight, bias, running_mean, running_var, training, momentum, eps
+):
+    bias = torch.zeros_like(weight) if bias is None else bias
+    mean = torch.zeros_like(weight) if running_mean is None else running_mean
+    var = torch.ones_like(weight) if running_var is None else running_var
+    op = (
+        aten._batch_norm_with_update_functional.default
+        if training
+        else aten._batch_norm_no_update.default
+    )
+    forward = _strict_native_batch_norm(
+        get_decompositions([op])[op], op, force_cudnn=True
+    )
+    result = forward(input, weight, bias, mean, var, momentum, eps)
+    return result if training else (*result, mean.clone(), var.clone())
+
+
 @functools.cache
 def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
