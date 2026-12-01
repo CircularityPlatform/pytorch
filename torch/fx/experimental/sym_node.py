@@ -500,6 +500,11 @@ class SymNode:
     ) -> SymNode:
         return self._is_non_overlapping_and_dense_indicator(sizes, strides)  # type: ignore[attr-defined]
 
+    def elementwise_output_stride(self, args: list[SymNode]) -> SymNode:
+        return to_node(
+            self, elementwise_output_stride(*(wrap_node(arg) for arg in args))
+        )
+
     # Make C++ happy
     def sym_or(self, other: SymNode) -> SymNode:
         return self.or_(other)
@@ -1182,9 +1187,19 @@ def _sympy_max(a: sympy.Basic, b: sympy.Basic) -> sympy.Basic:
 
 
 def _sympy_ite(a: sympy.Basic, t: sympy.Basic, f: sympy.Basic) -> sympy.Basic:
-    import sympy
+    from sympy import And, Expr, Not, Or
+    from sympy.logic.boolalg import Boolean
 
-    return sympy.Piecewise((t, a), (f, True))
+    from torch.utils._sympy.functions import Where
+
+    if (
+        isinstance(t, Boolean)
+        and not isinstance(t, Expr)
+        and isinstance(f, Boolean)
+        and not isinstance(f, Expr)
+    ):
+        return Or(And(a, t), And(Not(a), f))
+    return Where(a, t, f)
 
 
 current_module = sys.modules[__name__]
@@ -1430,6 +1445,12 @@ sizes_strides_methods = {
     "is_channels_last_strides_3d": sympy_is_channels_last_strides_3d,
     "is_non_overlapping_and_dense_indicator": _sympy_is_non_overlapping_and_dense_indicator,
 }
+
+if TYPE_CHECKING:
+
+    def is_non_overlapping_and_dense_indicator(
+        sizes: list[int | SymInt], strides: list[int | SymInt]
+    ) -> int | SymInt: ...
 
 
 def to_node(self: SymNode, num: object) -> SymNode:

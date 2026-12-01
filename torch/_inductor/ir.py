@@ -7547,8 +7547,8 @@ class ConcatKernel(NopKernel):
             any_input_is_storage_and_layout is False
             and isinstance(fx_node_args, list)
             and any(
-                # pyrefly: ignore [missing-attribute]
-                "val" in arg.meta
+                isinstance(arg, torch.fx.Node)
+                and isinstance(arg.meta.get("val"), torch.Tensor)
                 and (
                     is_contiguous_for_memory_format_or_false(
                         # pyrefly: ignore [missing-attribute]
@@ -8449,6 +8449,7 @@ class ExternKernel(InputsKernel):
 
             if expanded_dims and not isinstance(x, TensorBox):
                 x = TensorBox(x)
+
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)
 

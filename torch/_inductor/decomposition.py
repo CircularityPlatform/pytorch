@@ -1945,6 +1945,8 @@ def add(
     if strict_complex or alpha is not None:
         # CUDA multiplies by complex alpha even when it is one.
         z = (1 if alpha is None else alpha) * y
+    if not strict_complex and any(t.ndim and t.stride(-1) != 1 for t in (x, z)):
+        return NotImplemented
     # Resolve conjugated values before viewing their real storage.
     if strict_complex:
         x = x.clone()
