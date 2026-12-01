@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+from unittest.mock import patch
+
 import torch
 import torch.distributed as dist
 from torch._decomp import register_decomposition
@@ -35,31 +37,51 @@ class TestDecompSharding(TestCase):
         super().tearDown()
         dist.destroy_process_group()
 
-    def test_aminmax_decomp(self):
+    def test_multi_output_decomp(self):
         """
         def decomp(x):
-            amin = aten.amin.default(x)
-            amax = aten.amax.default(x)
-            return return_types_aminmax(amin, amax)
+            return aten.amin.default(x), aten.amax.default(x)
         """
         from torch.distributed.tensor import empty as d_empty
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 
-        # 1d mesh
-        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        with torch.library._scoped_library("sharding_decomps", "FRAGMENT") as my_lib:
+            my_lib.define("minmax(Tensor x) -> (Tensor, Tensor)")
 
-        x_local = torch.randn(16)
-        x = DTensor.from_local(x_local, mesh, [Shard(0)], run_check=False)
-        out = torch.aminmax(x)
-        self.assertEqual(out.min.placements, (Partial("min"),))
-        self.assertEqual(out.max.placements, (Partial("max"),))
+            @torch.library.impl(my_lib, "minmax", "CPU")
+            def minmax_impl(x):
+                return torch.amin(x), torch.amax(x)
 
-        # 2d mesh
-        mesh = DeviceMesh("cpu", torch.arange(self.world_size).reshape(-1, 2))
+            @register_decomposition(torch.ops.sharding_decomps.minmax.default)
+            def minmax_decomp(x):
+                return torch.amin(x), torch.amax(x)
 
-        x = d_empty(16, 16, device_mesh=mesh, placements=[Shard(1), Partial("min")])
-        out = torch.aminmax(x)
-        self.assertEqual(out.min.placements, (Partial("min"), Partial("min")))
-        self.assertEqual(out.max.placements, (Partial("max"), Partial("max")))
+            @torch.library.register_fake("sharding_decomps::minmax")
+            def minmax_meta(x):
+                return x.new_empty(()), x.new_empty(())
+
+            _clear_sharding_prop_cache()
+            decomp_strategy = DTensor._op_dispatcher.sharding_propagator.decomp_strategy
+            propagate = decomp_strategy.propagate_strategy
+            with patch.object(
+                decomp_strategy, "propagate_strategy", wraps=propagate
+            ) as propagate_mock:
+                # 1d mesh
+                mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+                x_local = torch.randn(16)
+                x = DTensor.from_local(x_local, mesh, [Shard(0)], run_check=False)
+                out_min, out_max = torch.ops.sharding_decomps.minmax(x)
+                self.assertEqual(out_min.placements, (Partial("min"),))
+                self.assertEqual(out_max.placements, (Partial("max"),))
+
+                # 2d mesh
+                mesh = DeviceMesh("cpu", torch.arange(self.world_size).reshape(-1, 2))
+                placements = [Shard(1), Partial("min")]
+                x = d_empty(16, 16, device_mesh=mesh, placements=placements)
+                out_min, out_max = torch.ops.sharding_decomps.minmax(x)
+                self.assertEqual(out_min.placements, (Partial("min"), Partial("min")))
+                self.assertEqual(out_max.placements, (Partial("max"), Partial("max")))
+            self.assertTrue(propagate_mock.called)
 
     def test_custom_recursive_decomp(self):
         """
@@ -292,26 +314,32 @@ class TestDecompShardingWithComms(DTensorContinuousTestBase):
             self.assertEqual(r.full_tensor(), e)
 
     @with_comms
-    def test_decomp_schema_for_cache_aminmax(self):
-        """Test that aminmax with different dim kwargs doesn't hit stale cache."""
+    def test_decomp_schema_for_cache_std_mean(self):
+        """Test that std_mean with different keyword-only args doesn't hit stale cache."""
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
         device_mesh = self.build_device_mesh()
         t = torch.randn(
             self.world_size, 4, 4, requires_grad=False, device=self.device_type
         )
-        dt = distribute_tensor(t, device_mesh, [Shard(0)])
+        dt = distribute_tensor(t, device_mesh, [Shard(2)])
 
-        # First call: full reduction (no dim kwarg)
-        result_full = torch.aminmax(dt)
-        expected_full = torch.aminmax(t)
-        self.assertEqual(result_full.min.shape, expected_full.min.shape)
-        self.assertEqual(result_full.min.full_tensor(), expected_full.min)
-
-        # Second call: partial reduction with dim=1 kwarg
-        # This should NOT reuse the cached result from the first call
-        result_dim1 = torch.aminmax(dt, dim=1)
-        expected_dim1 = torch.aminmax(t, dim=1)
-        self.assertTrue(torch.equal(result_dim1.min.full_tensor(), expected_dim1.min))
-        self.assertTrue(torch.equal(result_dim1.max.full_tensor(), expected_dim1.max))
+        _clear_sharding_prop_cache()
+        decomp_strategy = DTensor._op_dispatcher.sharding_propagator.decomp_strategy
+        propagate = decomp_strategy.propagate_strategy
+        with patch.object(
+            decomp_strategy, "propagate_strategy", wraps=propagate
+        ) as propagate_mock:
+            # The calls differ only in keyword-only args, which must be part of
+            # the cache key once the first call has registered the op's schema
+            # info: a stale entry would give the last call, whose keepdim moves
+            # the output's shard from dim 1 to dim 2, the wrong shape.
+            for kwargs in [{"correction": 0}, {}, {"keepdim": True}]:
+                result = torch.std_mean(dt, dim=1, **kwargs)
+                expected = torch.std_mean(t, dim=1, **kwargs)
+                for r, e in zip(result, expected, strict=True):
+                    self.assertEqual(r.full_tensor(), e)
+        self.assertTrue(propagate_mock.called)
 
 
 if __name__ == "__main__":

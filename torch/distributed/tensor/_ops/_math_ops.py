@@ -22,6 +22,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     as_list,
     generate_redistribute_costs,
+    has_empty_shard,
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
@@ -451,15 +452,56 @@ LINEAR_REDUCTION_OPS = [
     op for op in LINEAR_REDUCTION_OP_MAP if op not in NON_LINEAR_BOOL_REDUCTION_OPS
 ]
 
+# max and min have no identity, so unlike the other linear reductions they
+# cannot reduce an empty shard; only they are registered with
+# _max_min_full_mesh_strategy_filter.
+MAX_MIN_REDUCTION_OPS = [
+    op for op in LINEAR_REDUCTION_OPS if LINEAR_REDUCTION_OP_MAP[op] in ("max", "min")
+]
+
+
+def _max_min_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject max/min strategies that leave some rank an empty shard of a reduced dim.
+
+    max and min have no identity, so their kernels raise on an empty reduced dim
+    instead of producing a value the Partial reduction could ignore. The
+    single-dim rule cannot see shard sizes, so this checks the full-mesh input
+    spec. Foreach ops reach it with the per-tensor op (_foreach_max as max).
+    """
+    op = op_schema.op
+    args = op_schema.args_schema
+    if op == aten.aminmax.default:
+        dims_arg = op_schema.kwargs_schema.get("dim")
+    elif LINEAR_REDUCTION_OP_MAP.get(op) in ("max", "min"):
+        dims_arg = args[1] if len(args) > 1 else None
+    else:
+        return True
+    input_spec = input_specs[0]
+    dims = _infer_reduction_dims(dims_arg, input_spec.ndim, op)
+    return not has_empty_shard(input_spec, dims)
+
 
 @register_single_dim_strategy(
     FOREACH_LINEAR_REDUCTION_OPS,
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
 )
 @register_single_dim_strategy(
-    LINEAR_REDUCTION_OPS,
+    MAX_MIN_REDUCTION_OPS,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
+)
+@register_single_dim_strategy(
+    [op for op in LINEAR_REDUCTION_OPS if op not in MAX_MIN_REDUCTION_OPS],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
@@ -498,6 +540,37 @@ def linear_reduction_single_dim_strategy(
         # nansum([nan, 1]) + nansum([2, 3]) = 6.
         strategies.remove([Partial("sum"), Partial("sum")])
     return strategies
+
+
+@register_single_dim_strategy(
+    aten.aminmax.default,
+    schema_info=RuntimeSchemaInfo(1, ["dim", "keepdim"]),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
+)
+def aminmax_single_dim_strategy(
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """aminmax: the amin and amax rules, zipped into (min, max) outputs."""
+    input_meta = args_schema[0]
+    if not isinstance(input_meta, TensorMeta):
+        raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
+    dims = _infer_reduction_dims(kwargs_schema.get("dim"), len(input_meta.shape), op)
+    keep_dim = bool(kwargs_schema.get("keepdim", False))
+    min_rules, max_rules = (
+        _reduction_single_dim_strategy(
+            args_schema,
+            reduction_dims=dims,
+            keep_dim=keep_dim,
+            reduction_linear=True,
+            reduction_op=reduction_op,
+        )
+        for reduction_op in ("min", "max")
+    )
+    return [[lo[0], hi[0], *lo[1:]] for lo, hi in zip(min_rules, max_rules)]
 
 
 def _is_spec_evenly_sharded_on_dim(spec: DTensorSpec, dim: int) -> bool:

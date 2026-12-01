@@ -771,7 +771,6 @@ ops_unbacked_dtensor_dde = {
     xfail("addmm", "decomposed"),
     xfail("addr"),
     xfail("alias_copy"),
-    xfail("aminmax"),
     xfail("argsort"),
     xfail("argwhere"),
     xfail("as_strided"),
