@@ -157,6 +157,28 @@ inline bool check_flash_causal_non_square_seqlens(
   return true;
 }
 
+inline bool check_flash_attention_dropout(
+    sdp_params const& params,
+    bool debug) {
+  if (params.dropout == 0.0) {
+    return true;
+  }
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  auto device_architecture = device_prop->architecture;
+  if (device_architecture ==
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc ||
+      device_architecture ==
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg) {
+    if (debug) {
+      TORCH_WARN(
+          "FlashAttentionXPU with dropout is disabled on PVC due to known "
+          "accuracy issues with older IGC versions (requires IGC >= 2.27.10).");
+    }
+    return false;
+  }
+  return true;
+}
+
 inline bool check_flash_attention_deterministic(
     const sdp_params& params,
     bool debug) {
@@ -175,17 +197,17 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   // cover the nested fallback, which runs the dense kernel once per
   // constituent.
   constexpr auto general_constraints =
-      std::array<bool (*)(sdp_params const&, bool), 10>{
+      std::to_array<bool (*)(sdp_params const&, bool)>({
           is_flash_attention_available,
           check_flash_attention_hardware_support,
           check_for_attn_mask,
-          check_for_dropout,
+          check_flash_attention_dropout,
           check_tensor_shapes,
           check_flash_causal_non_square_seqlens,
           check_flash_attention_datatype,
           check_flash_attention_head_dim_size,
           check_flash_attention_layout,
-          check_flash_attention_deterministic};
+          check_flash_attention_deterministic});
   for (auto& constraint : general_constraints) {
     if (!constraint(params, debug)) {
       return false;
@@ -207,10 +229,10 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
     // inputs that require grad nor causal masking over ragged sequence
     // lengths.
     constexpr auto nested_constraints =
-        std::array<bool (*)(sdp_params const&, bool), 3>{
+        std::to_array<bool (*)(sdp_params const&, bool)>({
             check_requires_grad_and_nested,
             check_batch_size_nested,
-            check_for_seq_len_0_nested_tensor};
+            check_for_seq_len_0_nested_tensor});
     for (auto& constraint : nested_constraints) {
       if (!constraint(params, debug)) {
         return false;
@@ -227,10 +249,10 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   }
 
   constexpr auto dense_constraints =
-      std::array<bool (*)(sdp_params const&, bool), 3>{
+      std::to_array<bool (*)(sdp_params const&, bool)>({
           check_batch_size_and_num_heads_dense<true /*supports GQA*/>,
           check_nonzero_sequence_lengths_dense,
-          check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim*/>};
+          check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim*/>});
   for (auto& constraint : dense_constraints) {
     if (!constraint(params, debug)) {
       return false;

@@ -3559,6 +3559,10 @@ class TestTorchDeviceType(TestCase):
             out2 = out1.to(torch.float)
             self.assertEqual(out2, out1, atol=0, rtol=0, exact_dtype=False)
 
+    # A NaN constant that a compiled kernel stores in the reduced type gets a
+    # different payload, so the two sides only agree bit for bit while the
+    # strided copy stays fused into the float32 conversion.
+    @skipIfTorchInductor("compares NaN payloads of an eager copy bit for bit")
     @onlyAccelerator
     @dtypes(torch.bfloat16, torch.half)
     def test_reduced_type_float_copy_special_values(self, device, dtype):
@@ -4417,7 +4421,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: find a test suite for the masked scatter operator
     @onlyNativeDeviceTypes
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5286")
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_masked_scatter(self, device, dtype):
         dt = dtype
@@ -4442,11 +4445,12 @@ class TestTorchDeviceType(TestCase):
         dest_ones.masked_scatter_(mask, src_ones)
         self.assertEqual(dest_ones, dest_ones_expected, atol=0, rtol=0)
 
-        # Bound checking in CUDA is done inside a kernel
+        # Bound checking in CUDA and XPU is done inside a kernel
         # in order to avoid synchronization, but this means
-        # we can not clear the failures. So there is no way
-        # to test it then recover.
-        if self.device_type != 'cuda':
+        # we can not clear the failures (CUDA leaves a sticky error,
+        # XPU aborts the process at the next sync). So there is no
+        # way to test it then recover.
+        if self.device_type not in ('cuda', 'xpu'):
             # make src smaller. this should fail
             src = torch.zeros(num_copy - 1, dtype=dt, device=device)
             with self.assertRaises(RuntimeError):

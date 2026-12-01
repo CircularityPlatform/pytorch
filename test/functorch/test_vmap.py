@@ -27,7 +27,6 @@ from common_utils import (
     is_valid_inplace_sample_input,
     opsToleranceOverride,
     skip,
-    skipIf,
     tol1,
     xfail,
     xfailIf,
@@ -4215,11 +4214,6 @@ class TestVmapBatchedGradientDevice(Namespace.TestVmapBase):
                 randomness=randomness,
             )(query, key, value)
 
-            if device_type == "xpu" and backend == SDPBackend.FLASH_ATTENTION:
-                # can_use_flash_attention rejects any non-zero dropout on XPU, so the
-                # call below would fail on the missing kernel, not on vmap randomness.
-                self.skipTest("XPU flash attention does not support dropout")
-
             fail_with_randomness = randomness == "error"
             if backend != SDPBackend.MATH:
                 fail_with_randomness |= randomness == "same"
@@ -4661,8 +4655,6 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
                         sample.kwargs["memory_format"] == torch.channels_last
                     ),
                 ),
-                # https://github.com/pytorch/pytorch/issues/164556
-                skipIf("cholesky_solve", lambda *args: TEST_WITH_ROCM),
             }
         ),
     )
