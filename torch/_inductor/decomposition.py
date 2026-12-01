@@ -1413,6 +1413,8 @@ def _cuda_complex_activation_backward_math(
 ):
     """Native complex activation arithmetic; masks describe its iteration schedule."""
     gr, gi, yr, yi = grad.real, grad.imag, output.real, output.imag
+    if output.dtype == torch.complex32:
+        gr, gi, yr, yi = gr.float(), gi.float(), yr.float(), yi.float()
 
     def multiply(ar, ai, br, bi, mask, *, gradient=False):
         ac, bd, ad, bc = ar * br, ai * bi, ar * bi, ai * br
