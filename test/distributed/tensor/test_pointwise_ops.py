@@ -911,6 +911,41 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
+    @parametrize("reduce_op", ["sum", "avg", "max", "min"])
+    def test_complex_partial_input(self, reduce_op):
+        # complex(re, im) = re + i * im is linear, so pending Partial("sum"/"avg")
+        # inputs pass through without communication. Complex numbers are
+        # unordered, so Partial("max"/"min") inputs are reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.arange(2 * self.world_size, device=self.device_type) % 3 - 1.0
+        sharded = distribute_tensor(rows.view(-1, 2), device_mesh, [Shard(0)])
+        reduce = {
+            "sum": torch.sum,
+            "avg": torch.mean,
+            "max": torch.amax,
+            "min": torch.amin,
+        }[reduce_op]
+        d_input = reduce(sharded, 0)
+        self.assertEqual(d_input.placements, (Partial(reduce_op),))
+        full = d_input.full_tensor()
+        imag = torch.tensor([0.5, -2.0], device=self.device_type)
+        d_imag = distribute_tensor(imag, device_mesh, [Replicate()])
+        linear = reduce_op in ("sum", "avg")
+
+        with CommDebugMode() as comm_mode:
+            result = torch.complex(d_input, d_input)
+        if linear:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+        expected = (Partial(reduce_op),) if linear else (Replicate(),)
+        self.assertEqual(result.placements, expected)
+        self.assertEqual(result.full_tensor(), torch.complex(full, full))
+
+        result = torch.complex(d_input, d_imag)
+        if not linear:
+            self.assertEqual(result.placements, (Replicate(),))
+        self.assertEqual(result.full_tensor(), torch.complex(full, imag))
+
+    @with_comms
     def test_mul_div_replicate_partial_asymmetry(self):
         # mul is bilinear: r * (p1 + p2) = r*p1 + r*p2, so R * P(sum) -> P(sum).
         # div is only linear in the numerator: r / (p1 + p2) != r/p1 + r/p2.
