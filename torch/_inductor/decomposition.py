@@ -740,7 +740,47 @@ def clamp(
 @register_decomposition([aten.silu])
 @pw_cast_for_opmath
 def silu(x: torch.Tensor) -> torch.Tensor:
+    if is_strict_cuda_triton(x.device) and x.dtype in (
+        torch.complex64,
+        torch.complex128,
+    ):
+        x = x.resolve_conj().resolve_neg()
+        er, ei = _cuda_complex_exp_neg_parts(x)
+        return torch.complex(*_cuda_complex_c10_divide(x.real, x.imag, 1 + er, 0 + ei))
     return x / (1 + x.neg().exp())
+
+
+def _cuda_complex_exp_neg_parts(x):
+    """Thrust's complex exp(-x), including its scaled overflow interval."""
+    xr, yi = -x.real, -x.imag
+    exp_x, cos_y, sin_y = torch.exp(xr), torch.cos(yi), torch.sin(yi)
+    if xr.dtype == torch.float64:
+        int_dtype, mantissa, bias = torch.int64, 52, 1023
+        k, kln2, lower, upper = 1799, 1246.97177782734161156, 0x40862E42, 0x4096B8E4
+        word = (xr.view(int_dtype) >> 32) & 0xFFFFFFFF
+    else:
+        int_dtype, mantissa, bias = torch.int32, 23, 127
+        k, kln2, lower, upper = 235, 162.88958740, 0x42B17218, 0x43400074
+        word = xr.view(int_dtype).to(torch.int64) & 0xFFFFFFFF
+    scale_region = (word >= lower) & (word <= upper)
+    reduced_bits = torch.exp(xr - kln2).view(int_dtype)
+    shift = (reduced_bits >> mantissa) - 2 * bias + k
+    scaled = ((reduced_bits & ((1 << mantissa) - 1)) | (2 * bias << mantissa)).view(
+        xr.dtype
+    )
+    half = torch.div(shift, 2, rounding_mode="trunc")
+    scale1 = ((bias + half) << mantissa).to(int_dtype).view(xr.dtype)
+    scale2 = ((bias + shift - half) << mantissa).to(int_dtype).view(xr.dtype)
+    er = torch.where(scale_region, cos_y * scaled * scale1 * scale2, exp_x * cos_y)
+    ei = torch.where(scale_region, sin_y * scaled * scale1 * scale2, exp_x * sin_y)
+    nonfinite_y = ~torch.isfinite(yi)
+    er = torch.where(
+        nonfinite_y,
+        torch.where(torch.isinf(xr), torch.where(xr < 0, 0.0, xr), math.nan),
+        er,
+    )
+    ei = torch.where(nonfinite_y, torch.where(torch.isneginf(xr), 0.0, math.nan), ei)
+    return torch.where(yi == 0, exp_x, er), torch.where(yi == 0, yi, ei)
 
 
 @register_decomposition(aten.gelu.default)
@@ -1430,6 +1470,11 @@ def _strict_complex_activation_backward(grad, output, *, sigmoid):
 
 @register_decomposition(aten.tanh_backward.default)
 def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    complex_result = _strict_complex_activation_backward(
+        grad_output, output, sigmoid=False
+    )
+    if complex_result is not None:
+        return complex_result
     inputs = _strict_pointwise_inputs(grad_output, output)
     if inputs is None:
         return decomp_tanh_backward(grad_output, output)
@@ -1445,6 +1490,11 @@ def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tens
 
 @register_decomposition(aten.sigmoid_backward.default)
 def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    complex_result = _strict_complex_activation_backward(
+        grad_output, output, sigmoid=True
+    )
+    if complex_result is not None:
+        return complex_result
     inputs = _strict_pointwise_inputs(grad_output, output)
     if inputs is None:
         return decomp_sigmoid_backward(grad_output, output)
