@@ -1,5 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 from torch.distributed.checkpoint._nested_dict import (
     flatten_state_dict,

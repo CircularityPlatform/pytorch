@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import auto, Enum
@@ -7,8 +8,14 @@ from functools import partial
 from io import BytesIO
 from typing import Any
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.checkpoint as DCP
 import torch.distributed.checkpoint.state_dict_saver as saver
 import torch.nn as nn

@@ -8,7 +8,10 @@ On Linux, processes that have imported what files share fork a child for each fi
 a file's failure is always that of its own process. So is every file on macOS, where
 a fork cannot use the Metal that its parent has started, and on Windows, which has
 no fork. A run starts a process for every file, so how long one takes to import torch
-and the test utilities is timed for the plan."""
+and the test utilities is timed for the plan.
+A file that cannot be listed fails the listing. One that has no tests for a machine
+says so itself and ends before what it cannot import there, as the files of
+test/distributed do where torch is built without it."""
 
 from __future__ import annotations
 
@@ -38,11 +41,13 @@ FORKS = str(Path(__file__).with_name("forks.py"))
 # guard decides as it does in a run, and it lists through pytest, whose ids a run
 # uses. Without pytest's cache, which every file would write.
 LIST = ["--use-pytest", "--collect-only", "--verbosity=-1", "-p", "no:cacheprovider"]
-# The fields the ci database files a test run under. The process that prints them
-# imports torch and the test utilities, as a test file's own process does first.
+# The fields the ci database files a test run under, and the variables of the tests
+# that it files it with. The process that prints them imports torch and the test
+# utilities, as a test file's own process does first.
 ENVIRONMENT = (
     "import json; from torch.testing._internal.torchci.environment import capture; "
-    "print('tci-environment', json.dumps(capture().identity()))"
+    "found = capture(); "
+    "print('tci-environment', json.dumps([found.identity(), found.flags]))"
 )
 
 
@@ -62,9 +67,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--markers", default="", help=markers)
 
 
-def fresh(env: dict[str, str]) -> tuple[float, dict[str, Any]]:
+def fresh(env: dict[str, str]) -> tuple[float, dict[str, Any], dict[str, str]]:
     """Start a process of its own that imports torch and the test utilities: how long
-    it takes, and the fields the ci database files a test run of this machine under."""
+    it takes, the fields the ci database files a test run of this machine under, and
+    the variables it files it with, those that are set."""
     began = time.monotonic()
     where: dict[str, Any] = {"cwd": TEST_DIR, "env": env, "text": True}
     probe = [sys.executable, "-c", ENVIRONMENT]
@@ -72,7 +78,8 @@ def fresh(env: dict[str, str]) -> tuple[float, dict[str, Any]]:
     said = done.stdout.rsplit("tci-environment ", 1)
     if done.returncode or len(said) != 2:
         sys.exit("cannot import the installed torch from test/")
-    return time.monotonic() - began, json.loads(said[1].split("\n", 1)[0])
+    identity, flags = json.loads(said[1].split("\n", 1)[0])
+    return time.monotonic() - began, identity, {k: v for k, v in flags.items() if v}
 
 
 def tests(file: str, printed: str) -> list[str]:
@@ -123,21 +130,24 @@ def run(args: argparse.Namespace) -> None:
     # finds the source tree instead of the installed wheel.
     where: dict[str, Any] = {"cwd": TEST_DIR, "env": env, "text": True}
     start = time.monotonic()
-    forked = 0
-
-    def listing(files: list[str], marker: str) -> dict[str, dict[str, Any]]:
-        """List the tests of `files` that pytest's -m `marker` keeps. `left_out` says
-        whether it left tests marked serial out."""
-        nonlocal forked
-        if not files:
-            return {}
-        results: dict[str, dict[str, Any]] = {}
-        retries: dict[str, Future[dict[str, Any]]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    retries: dict[str, Future[dict[str, Any]]] = {}
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch,
+        ThreadPoolExecutor(args.jobs) as pool,
+    ):
+        # What a run pays for every file and a listing does not: almost every fork
+        # finds torch and the test utilities imported, a process of its own imports
+        # them first.
+        # What a file makes as it is imported goes with the listing: a fork ends
+        # without the cleanup that would remove it.
+        env["TMPDIR"] = scratch
+        started = pool.submit(fresh, env)
         folder = tempfile.mkdtemp(dir=scratch)
         out = {file: f"{folder}/{n}.out" for n, file in enumerate(files)}
-        # conftest.py writes there how many tests marked serial -m leaves out.
-        count = {file: f"{folder}/{n}.count" for n, file in enumerate(files)}
-        keep = {f: ["-m", marker, f"--serial-report-file={count[f]}"] for f in files}
+        # conftest.py writes there which of the tests kept are marked serial.
+        mark = {file: f"{folder}/{n}.serial" for n, file in enumerate(files)}
+        keep = {f: ["-m", args.markers, f"--serial-list-file={mark[f]}"] for f in files}
         # And there how many of the file's tests are marked subprocess.
         apart = {file: f"{folder}/{n}.apart" for n, file in enumerate(files)}
         tell = {f: f"--subprocess-report-file={apart[f]}" for f in files}
@@ -180,7 +190,7 @@ def run(args: argparse.Namespace) -> None:
                 signal.alarm(0)
                 end()
                 forks.wait()
-        forked += len(results)
+        forked = len(results)
         for file in files:
             if file not in results and file not in retries:
                 again(file)
@@ -191,44 +201,18 @@ def run(args: argparse.Namespace) -> None:
             beyond = results[file]["seconds"] - started.result()[0]
             results[file]["seconds"] = round(max(0.0, beyond), 2)
 
-        def some(report: str) -> bool:
-            lines = Path(report).read_text().split() if Path(report).exists() else []
-            return any(map(int, lines))
+        def said(report: str) -> str:
+            return Path(report).read_text() if Path(report).exists() else ""
 
         for file, result in results.items():
-            result["left_out"] = some(count[file])
-            result["subprocess"] = some(apart[file])
-        return results
-
-    with (
-        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch,
-        ThreadPoolExecutor(args.jobs) as pool,
-    ):
-        # What a run pays for every file and a listing does not: almost every fork
-        # finds torch and the test utilities imported, a process of its own imports
-        # them first.
-        # What a file makes as it is imported goes with the listing: a fork ends
-        # without the cleanup that would remove it.
-        env["TMPDIR"] = scratch
-        started = pool.submit(fresh, env)
-        only = f"({args.markers}) and " if args.markers else ""
-        beside = listing(files, f"{only}not serial")
-        again = [f for f in files if beside[f]["left_out"]]
-        marked = listing(again, f"{only}serial")
-    results = {}
-    for file in files:
-        first, second = beside[file], marked.get(file, {"seconds": 0, "tests": []})
-        # A file is loaded once for its tests, whichever of them a run keeps.
-        seconds = max(first["seconds"], second["seconds"])
-        results[file] = {"seconds": seconds, "tests": first["tests"] + second["tests"]}
-        if second["tests"]:
-            results[file]["serial"] = second["tests"]
-        if first["subprocess"]:
-            results[file]["subprocess"] = True
-        if error := first.get("error") or second.get("error"):
-            results[file]["error"] = error
-    took, environment = started.result()
-    content = {"environment": environment, "markers": args.markers}
+            marked = set(tests(file, said(mark[file])))
+            if serial := [test for test in result["tests"] if test in marked]:
+                result["serial"] = serial
+            if any(map(int, said(apart[file]).split())):
+                result["subprocess"] = True
+    results = {file: results[file] for file in files}
+    took, environment, flags = started.result()
+    content = {"environment": environment, "flags": flags, "markers": args.markers}
     content |= {"start": round(took, 2), "files": results}
     with gzip.open(args.output, "wt") as f:
         json.dump(content, f)
@@ -239,14 +223,11 @@ def run(args: argparse.Namespace) -> None:
     if args.markers:
         print(f"only the tests that pytest's -m keeps for: {args.markers}")
     print(f"a new process imports torch and the test utilities in {took:.1f}s")
-    serial = sum(len(result.get("serial", ())) for result in results.values())
-    print(f"{serial} of the tests are marked serial, in {len(marked)} files")
+    counts = [len(r["serial"]) for r in results.values() if "serial" in r]
+    print(f"{sum(counts)} of the tests are marked serial, in {len(counts)} files")
     processes = sum(1 for result in results.values() if "subprocess" in result)
     print(f"{processes} files are marked subprocess: a process for each of their tests")
-    listings = len(files) + len(marked)
-    print(
-        f"{forked} of the {listings} listings by a fork, the others by a process of their own"
-    )
+    print(f"{forked} files listed by a fork, the others by a process of their own")
     slowest = sorted(files, key=lambda file: -results[file]["seconds"])[:5]
     print("slowest: " + ", ".join(f"{f} {results[f]['seconds']:.0f}s" for f in slowest))
     errors = {file: r["error"] for file, r in results.items() if "error" in r}
@@ -257,5 +238,6 @@ def run(args: argparse.Namespace) -> None:
             # pytest's summary line of a collection error, else the last thing said.
             summary = [line for line in lines if line.startswith("ERROR ")] or lines
             print(f"  {file}: {summary[-1][:200]}")
+        sys.exit("a test file could not be collected")
     if not total:
         sys.exit("no tests collected")

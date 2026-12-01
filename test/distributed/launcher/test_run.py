@@ -19,6 +19,13 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest import mock
 from unittest.mock import MagicMock, Mock, patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import pytest
 
 import torch

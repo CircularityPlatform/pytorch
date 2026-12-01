@@ -8,8 +8,14 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
-from torch import distributed as dist
 from torch.cuda.amp.common import amp_definitely_not_available
 from torch.distributed.fsdp import CPUOffload, MixedPrecision
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
@@ -44,11 +50,6 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
-
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 
 if TEST_WITH_DEV_DBG_ASAN:

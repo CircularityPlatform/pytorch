@@ -5,8 +5,14 @@ import unittest
 import unittest.mock
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch._C._distributed_c10d import FakeWork, WorkResult
@@ -34,10 +40,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import MLPModule
 from torch.testing._internal.distributed.fake_pg import FakeProcessGroup, FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 device_type = get_devtype().type
 

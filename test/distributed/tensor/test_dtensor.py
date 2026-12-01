@@ -5,14 +5,21 @@ import copy
 import io
 import pathlib
 import pickle
+import sys
 import tempfile
 import unittest
 from multiprocessing.reduction import ForkingPickler
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from numpy.testing import assert_array_equal
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import AsyncCollectiveTensor

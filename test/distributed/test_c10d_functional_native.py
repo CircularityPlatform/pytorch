@@ -1,12 +1,19 @@
 # Owner(s): ["module: c10d"]
 import gc
 import re
+import sys
 import threading
 import unittest
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 from torch._C import FileCheck
 from torch._inductor.utils import fresh_cache, run_and_get_code, run_and_get_triton_code
@@ -57,13 +64,6 @@ def load_test_module(name):
 
 
 AOTIRunnerUtil = load_test_module("inductor.test_aot_inductor_utils").AOTIRunnerUtil
-
-import sys
-
-
-if not dist.is_available():
-    print("distributed package not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 
 @requires_accelerator_dist_backend()

@@ -2,7 +2,15 @@
 
 import copy
 import math
+import sys
 from typing import Any
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.distributed.flight_recorder.components.builder import build_db

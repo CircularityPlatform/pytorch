@@ -7,10 +7,16 @@ import unittest
 from collections.abc import Callable
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
-import torch.distributed as dist
 import torch.fx as fx
 
 # for some reason importing functional collectives after dynamo breaks collectives handling!

@@ -1,11 +1,18 @@
 # Owner(s): ["oncall: distributed"]
 
 
+import sys
 from itertools import chain, permutations, product
 from unittest.mock import patch
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,

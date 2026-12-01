@@ -3,8 +3,14 @@
 import os
 import sys
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.checkpoint as dist_cp
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import (
@@ -28,10 +34,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(

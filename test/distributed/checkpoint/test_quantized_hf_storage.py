@@ -1,9 +1,17 @@
 # Owner(s): ["oncall: distributed checkpointing"]
 
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.distributed.checkpoint._hf_utils import _HFStorageInfo

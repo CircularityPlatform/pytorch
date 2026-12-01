@@ -4,11 +4,18 @@
 import copy
 import functools
 import itertools
+import sys
 from pprint import pformat
 from typing import NamedTuple
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,

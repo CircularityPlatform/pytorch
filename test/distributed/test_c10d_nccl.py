@@ -21,6 +21,13 @@ from enum import auto, Enum
 from itertools import chain, product
 from unittest import mock, SkipTest
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed as c10d
 import torch.distributed._functional_collectives as _functional_collectives
@@ -52,7 +59,6 @@ from test_c10d_common import (
     ModuleForDdpCommHook,
 )
 
-import torch.distributed as dist
 import torch.distributed.algorithms.ddp_comm_hooks.default_hooks as default
 import torch.distributed.algorithms.ddp_comm_hooks.powerSGD_hook as powerSGD
 import torch.nn.functional as F

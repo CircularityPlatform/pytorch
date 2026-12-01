@@ -1,6 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 
 import logging
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from torch.distributed._shard.sharded_tensor.logger import _get_or_create_logger
 from torch.testing._internal.common_utils import (

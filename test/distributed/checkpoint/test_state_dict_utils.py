@@ -1,10 +1,17 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import io
+import sys
 import unittest
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,

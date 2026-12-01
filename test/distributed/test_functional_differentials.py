@@ -3,8 +3,14 @@
 import sys
 from functools import partial, wraps
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed import _functional_collectives as fcols
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
@@ -19,11 +25,6 @@ from torch.testing._internal.common_utils import (
     serialTestFile,
     subtest,
 )
-
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 
 # Determine available devices

@@ -4,8 +4,14 @@ import os
 import sys
 from typing import Any, cast
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.futures
 import torch.nn
 from torch.distributed._shard import sharded_tensor

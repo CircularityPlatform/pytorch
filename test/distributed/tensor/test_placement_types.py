@@ -1,6 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import itertools
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import sympy
 

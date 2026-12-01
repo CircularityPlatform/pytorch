@@ -7,9 +7,15 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.nn as nn
-from torch import distributed as dist
 from torch.distributed.fsdp._common_utils import (
     _get_param_to_fqns,
     _override_module_mixed_precision,
@@ -25,10 +31,6 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(

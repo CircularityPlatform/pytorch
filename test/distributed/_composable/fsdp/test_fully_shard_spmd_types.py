@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 import unittest
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed.fsdp import (
     DataParallelMeshDims,

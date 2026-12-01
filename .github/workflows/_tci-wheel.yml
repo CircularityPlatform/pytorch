@@ -20,9 +20,38 @@ env:
   WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}
 
 jobs:
+  pick-builder:
+    # The machine of the build, chosen right before it: one of the builders that its
+    # entry names, by their queues at this moment, as HUD has them, and none whose
+    # clusters take no job, as during maintenance: Grafana has what they say. On a
+    # machine of GitHub's, as main's job that chooses its runners is
+    # (_runner-determinator.yml), and in GitHub's environment `tci`, which holds the
+    # tokens that HUD and Grafana ask for: no job that builds or runs tests has them.
+    runs-on: ubuntu-24.04
+    environment: tci
+    outputs:
+      machines: ${{ steps.choose.outputs.machines }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools/tci
+          sparse-checkout-cone-mode: false
+      - id: choose
+        env:
+          BUILD: ${{ inputs.build }}
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+        run: |
+          printf '[%s]' "$BUILD" > "$RUNNER_TEMP/builds.json"
+          python3 -m tools.tci.machines builder "$RUNNER_TEMP/builds.json" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: pick-builder
+    # Also where no machine was chosen: on the first of its builders then.
+    if: ${{ !cancelled() }}
     name: build
-    runs-on: ${{ fromJSON(inputs.build).builder }}
+    # The one of its builders that was chosen for the build, else the first.
+    runs-on: ${{ fromJSON(needs.pick-builder.outputs.machines || '{}')[join(fromJSON(inputs.build).builder, ' ')] || fromJSON(inputs.build).builder[0] }}
     # In the image of the build. macOS and Windows have none: they build on the machine.
     container:
       image: ${{ fromJSON(inputs.build).image || '' }}
@@ -38,6 +67,48 @@ jobs:
           git config --global core.symlinks true
           git config --global core.ignorecase false
           git config --global core.fsmonitor false
+      # Windows: the tree and the build on the machine's own disk, which is empty and
+      # writes files several times faster than the system disk, a network volume
+      # restored from the machines' image. It becomes the folder above the workspace,
+      # so that no path changes: the compiler cache has main's paths in its keys. Not
+      # the workspace itself: a new volume has a system folder, which the checkout
+      # could not delete. The workspace stays on the system disk where Python would
+      # find it under another path, and on a machine whose own disk a job has had: a
+      # machine is kept for later jobs, with a new system disk and its own as it was.
+      - if: fromJSON(inputs.build).os == 'windows'
+        shell: powershell
+        # Not in the workspace, which is deleted for a moment.
+        working-directory: ${{ runner.temp }}
+        run: |
+          $workspace = $env:GITHUB_WORKSPACE
+          $above = Split-Path $workspace
+          try {
+            $disk = Get-Disk | Where-Object FriendlyName -like '*EC2 NVMe*' |
+              Where-Object PartitionStyle -eq 'RAW' | Select-Object -First 1
+            if (-not $disk) {
+              Write-Host 'the workspace stays: the machine has no disk of its own left'
+              exit 0
+            }
+            [IO.Directory]::Delete($workspace)
+            $new = $disk | Initialize-Disk -PartitionStyle GPT -PassThru |
+              New-Partition -UseMaximumSize
+            $new | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+            $new | Add-PartitionAccessPath -AccessPath $above
+            $mounted = $true
+            New-Item -ItemType Directory -Path $workspace | Out-Null
+            $resolve = 'import os, sys; print(os.path.realpath(sys.argv[1]))'
+            $real = C:\Jenkins\Miniconda3\python.exe -c $resolve $workspace
+            if ($real -ne $workspace) { throw "Python finds the workspace at $real" }
+            Write-Host "the workspace is on disk $($disk.Number), $($disk.FriendlyName)"
+          } catch {
+            Write-Host "::warning::the workspace stays on the system disk: $_"
+            if ($mounted) {
+              $new | Remove-PartitionAccessPath -AccessPath $above -Confirm:$false
+            }
+          }
+          New-Item -ItemType Directory -Force -Path $workspace | Out-Null
+          # Not Python's exit code, with which GitHub would end the step.
+          exit 0
       # Linux only: the machines of macOS and Windows have a role of their own, which
       # reaches the compiler cache of main's builds there and the wheel's bucket.
       - if: fromJSON(inputs.build).os == 'linux'
@@ -69,13 +140,12 @@ jobs:
       # under that job's key.
       - if: fromJSON(inputs.build).os == 'macos'
         env:
-          PYTHON: ${{ fromJSON(inputs.build).python }}
+          PYTHON: ${{ fromJSON(inputs.build).python_version }}
         run: |
-          minor=$(cut -d. -f1,2 <<< "$PYTHON")
           brew update
-          brew install "python@$minor"
+          brew install "python@$PYTHON"
           VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
-          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$(brew --prefix)/bin/python$PYTHON" -m venv "$VENV_PATH"
           "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
           echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
           if [ "$(/usr/local/bin/sccache --version 2>/dev/null)" != "sccache 0.4.1" ]; then
@@ -148,23 +218,58 @@ jobs:
           s3-bucket: gha-artifacts
           retention-days: 1
           if-no-files-found: error
-      # For the jobs that list the tests, which start with this one and wait for the
-      # wheel: `built` once it is uploaded, else `failed` and the attempt of the run.
-      - if: always() && fromJSON(inputs.build).tests
-        run: echo "${{ job.status == 'success' && 'built' || format('failed {0}', github.run_attempt) }}" > tci-state
-      - if: always() && fromJSON(inputs.build).tests
-        uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+      # The entry of `tests` that names no collector: its tests are listed here, by the
+      # machine that built the wheel, in the steps below. One entry of a build at most.
+      - id: listed
+        if: fromJSON(inputs.build).tests
+        env:
+          BUILD: ${{ inputs.build }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          entries = [t for t in json.loads(os.environ["BUILD"])["tests"] if "collector" not in t]
+          if len(entries) > 1:
+              sys.exit("a build lists the tests of one entry: several name no collector")
+          print("entry=" + (json.dumps(entries[0]) if entries else ""))
+          EOF
+      # Windows: for the steps below what the activation of the build's Python and
+      # Visual Studio's set, as in _tci-environment.yml.
+      - if: steps.listed.outputs.entry && fromJSON(inputs.build).os == 'windows'
+        shell: cmd
+        run: |
+          C:\Jenkins\Miniconda3\envs\py_tmp\python -c "import json, os; json.dump(dict(os.environ), open(os.environ['RUNNER_TEMP'] + '/tci-before.json', 'w'))" || exit /b 1
+          call C:\Jenkins\Miniconda3\Scripts\activate.bat C:\Jenkins\Miniconda3 || exit /b 1
+          call conda activate py_tmp || exit /b 1
+          call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          python -c "import json, os; was = json.load(open(os.environ['RUNNER_TEMP'] + '/tci-before.json')); new = {k: v for k, v in os.environ.items() if was.get(k) != v and k.isidentifier()} | {'DISTUTILS_USE_SDK': '1'}; open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(''.join(f'{k}={v}\n' for k, v in new.items()))"
+      # The wheel and the packages of the entry, as in _tci-environment.yml.
+      - if: steps.listed.outputs.entry && fromJSON(inputs.build).os != 'windows'
+        run: |
+          python -m pip install dist/*.whl ${{ fromJSON(steps.listed.outputs.entry || '{}').test_packages }}
+      - if: steps.listed.outputs.entry && fromJSON(inputs.build).os == 'windows'
+        run: |
+          python -m pip install uv
+          python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ fromJSON(steps.listed.outputs.entry || '{}').test_packages }}
+      - if: steps.listed.outputs.entry
+        env:
+          MARKERS: ${{ fromJSON(steps.listed.outputs.entry || '{}').markers }}
+        run: |
+          env ${{ fromJSON(steps.listed.outputs.entry || '{}').variables }} python -m tools.tci collect --markers "$MARKERS" --output tci-tests.json.gz
+      # The list, under the name of the entry's environment, for the job that plans its
+      # shards.
+      - if: steps.listed.outputs.entry
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ env.WHEEL }}-state
-          path: tci-state
-          s3-bucket: gha-artifacts
+          name: tci-tests-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}-${{ fromJSON(steps.listed.outputs.entry || '{}').device }}${{ fromJSON(steps.listed.outputs.entry || '{}').device_count && format('-{0}', fromJSON(steps.listed.outputs.entry || '{}').device_count) || '' }}${{ fromJSON(steps.listed.outputs.entry || '{}').mode && format('-{0}', fromJSON(steps.listed.outputs.entry || '{}').mode) || '' }}
+          path: tci-tests.json.gz
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       # The last step of a build: its wheel is installed and imported once on the machine
       # that built it, away from the source tree, with one operation on a tensor. Main
       # does as much after its debug build, since a wheel that built and could not be
-      # imported (https://github.com/pytorch/pytorch/issues/164297). After the uploads:
-      # the tests do not wait for it.
+      # imported (https://github.com/pytorch/pytorch/issues/164297). The jobs of the
+      # tests start when it has passed.
       - run: |
           python -m pip install --no-index --no-deps dist/*.whl
           cd /
@@ -174,12 +279,37 @@ jobs:
         run: |
           if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi
 
+  pick-collectors:
+    needs: build
+    # The machines of the jobs that list tests on a machine of their own kind, chosen
+    # when the wheel is built, since they start then: where an entry names collectors.
+    # As the job `pick-builder` above chooses the builder.
+    if: contains(toJSON(fromJSON(inputs.build).tests), '"collector"')
+    runs-on: ubuntu-24.04
+    environment: tci
+    outputs:
+      machines: ${{ steps.choose.outputs.machines }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools/tci
+          sparse-checkout-cone-mode: false
+      - id: choose
+        env:
+          BUILD: ${{ inputs.build }}
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+        run: |
+          printf '[%s]' "$BUILD" > "$RUNNER_TEMP/builds.json"
+          python3 -m tools.tci.machines collector "$RUNNER_TEMP/builds.json" >> "$GITHUB_OUTPUT"
+
   test:
-    # Not for a build without tests. GitHub lists a job that it skips by its name as
-    # it is written here, the expression not evaluated.
-    if: fromJSON(inputs.build).tests
-    # Beside the build, not after it: the job that lists an environment's tests sets
-    # itself up meanwhile, then waits for the wheel.
+    needs: [build, pick-collectors]
+    # After the build, when there is a wheel: not for a build without tests, nor where
+    # it failed. Also where no collector was chosen: a job then has the first of its
+    # list. GitHub lists a job that it skips by its name as it is written here, the
+    # expression not evaluated.
+    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(inputs.build).tests }}
     # Not the environment's name: the list of a run's jobs shows a job under its build by
     # the last part of its name alone, so the jobs of _tci-environment.yml name their
     # environment. With a value of the matrix: to a name without one GitHub adds the
@@ -196,3 +326,5 @@ jobs:
     with:
       build: ${{ inputs.build }}
       environment: ${{ toJSON(matrix) }}
+      machines: ${{ needs.pick-collectors.outputs.machines }}
+    secrets: inherit

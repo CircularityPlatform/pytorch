@@ -3,12 +3,19 @@
 import copy
 import dataclasses
 import functools
+import sys
 import unittest
 from typing import Any, NamedTuple
 from unittest.mock import patch
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh

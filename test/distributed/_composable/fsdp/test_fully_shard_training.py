@@ -5,14 +5,21 @@ import copy
 import functools
 import gc
 import itertools
+import sys
 import unittest
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed._composable import checkpoint, replicate
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (

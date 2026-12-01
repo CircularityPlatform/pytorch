@@ -5,11 +5,18 @@ import contextlib
 import itertools
 import logging
 import random
+import sys
 import unittest
 from unittest.mock import patch
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed._local_tensor import (
     maybe_disable_local_tensor_mode,
     maybe_run_for_local_tensor,

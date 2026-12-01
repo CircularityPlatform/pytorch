@@ -5,6 +5,7 @@ import functools
 import itertools
 import os
 import re
+import sys
 import tempfile
 import unittest
 import warnings
@@ -12,8 +13,14 @@ import weakref
 from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch._C._autograd import DeviceType

@@ -2,14 +2,21 @@
 
 import dataclasses
 import os
+import sys
 import tempfile
 import unittest
 from datetime import timedelta
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import psutil
 
 import torch
-import torch.distributed as dist
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,
     Shard as ShardedTensorShard,

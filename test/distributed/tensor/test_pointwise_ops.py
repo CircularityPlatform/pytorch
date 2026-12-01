@@ -1,9 +1,17 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 from unittest import skip
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.utils._pytree as pytree

@@ -166,6 +166,15 @@ def pytest_addoption(parser: Parser) -> None:
         "shard to this file",
     )
     parser.addoption(
+        "--serial-list-file",
+        action="store",
+        default=None,
+        dest="serial_list_file",
+        metavar="path",
+        help="write the node ids of the kept tests that are marked serial to this "
+        "file, one per line",
+    )
+    parser.addoption(
         "--subprocess-report-file",
         action="store",
         default=None,
@@ -221,6 +230,20 @@ class SerialReportPlugin:
             serial = shard.filter_items_by_shard(serial, *shard_args)
         with open(self.path, "a") as f:
             f.write(f"{len(serial)}\n")
+
+
+class SerialListPlugin:
+    """Writes the node ids of the kept tests that are marked serial, one per line
+    (see --serial-list-file). A runner that launches the test files itself reads
+    from it which tests of a file to run with none beside them."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        serial = [item for item in session.items if item.get_closest_marker("serial")]
+        with open(self.path, "w") as f:
+            f.writelines(f"{item.nodeid}\n" for item in serial)
 
 
 class SubprocessReportPlugin:
@@ -321,6 +344,11 @@ def pytest_configure(config: Config) -> None:
         config.pluginmanager.register(
             SerialReportPlugin(config.getoption("serial_report_file")),
             "serial_report_plugin",
+        )
+    if config.getoption("serial_list_file"):
+        config.pluginmanager.register(
+            SerialListPlugin(config.getoption("serial_list_file")),
+            "serial_list_plugin",
         )
     if config.getoption("subprocess_report_file"):
         config.pluginmanager.register(

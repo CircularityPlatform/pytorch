@@ -4,12 +4,19 @@ import copy
 import gc
 import inspect
 import os
+import sys
 import types
 import weakref
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import (
     _create_work_from_future,
     ErrorType,

@@ -1,11 +1,19 @@
 # Owner(s): ["module: dynamo"]
 import datetime
 import functools
+import sys
 import time
 import unittest
 from collections import Counter
 from unittest import mock
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch._dynamo

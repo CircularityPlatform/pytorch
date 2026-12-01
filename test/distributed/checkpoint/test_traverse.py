@@ -1,7 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from collections import OrderedDict
 from typing import TYPE_CHECKING
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed.checkpoint._traverse as _traverse

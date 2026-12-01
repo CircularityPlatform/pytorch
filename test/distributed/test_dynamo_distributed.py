@@ -5,11 +5,19 @@ import functools
 import logging
 import random
 import re
+import sys
 import unittest
 from contextlib import contextmanager
 from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import numpy as np
 
@@ -18,7 +26,6 @@ import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
 import torch._inductor.test_case
-import torch.distributed as dist
 import torch.optim as optim
 from torch import nn
 from torch._C import FileCheck

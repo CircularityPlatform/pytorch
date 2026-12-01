@@ -2,13 +2,20 @@
 # Owner(s): ["oncall: distributed"]
 import contextlib
 import random
+import sys
 import unittest
 import unittest.mock
 from collections.abc import Callable
 from typing import ClassVar
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.distributed_c10d as c10d
 import torch.nn.functional as F
 from torch import Tensor

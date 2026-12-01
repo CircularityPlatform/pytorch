@@ -4,13 +4,20 @@
 import copy
 import random
 import re
+import sys
 import threading
 import warnings
 from functools import partial
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch._dynamo
-import torch.distributed as dist
 import torch.testing._internal.common_methods_invocations as common_ops
 from torch.distributed._local_tensor import LocalTensorMode, reconcile_args
 from torch.distributed.tensor import (

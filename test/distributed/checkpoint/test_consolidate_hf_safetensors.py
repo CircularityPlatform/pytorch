@@ -4,11 +4,18 @@ import contextlib
 import importlib
 import json
 import os
+import sys
 import warnings
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed.checkpoint as dist_cp
-from torch import distributed as dist
 from torch.distributed.checkpoint._consolidate_hf_safetensors import (
     _calculate_max_contiguous_elements,
     _warn_skipped_fqns,

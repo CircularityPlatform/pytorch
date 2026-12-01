@@ -3,10 +3,17 @@
 """Single-process unit tests for c10d group creation and abort helpers."""
 
 import datetime
+import sys
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.distributed_c10d as c10d
 from torch.testing._internal.common_utils import (
     HardwareClassification,

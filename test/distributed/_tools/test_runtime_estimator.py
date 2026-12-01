@@ -1,7 +1,15 @@
 # Owner(s): ["oncall: distributed"]
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch import nn, optim

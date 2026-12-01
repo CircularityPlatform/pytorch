@@ -3,9 +3,17 @@
 """Checks how MultiProcContinuousTest combines rank results and shuts down."""
 
 import multiprocessing
+import sys
 import time
 import unittest
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch.testing._internal.common_distributed as cd
 from torch.testing._internal.common_utils import run_tests, serialTestFile, TestCase

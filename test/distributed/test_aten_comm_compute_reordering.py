@@ -1,6 +1,14 @@
 # Owner(s): ["module: inductor"]
+import sys
 import unittest
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch._dynamo

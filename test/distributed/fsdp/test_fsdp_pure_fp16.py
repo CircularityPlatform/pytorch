@@ -2,9 +2,15 @@
 
 import sys
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed.fsdp._traversal_utils as traversal_utils
-from torch import distributed as dist
 from torch.distributed.fsdp import (
     CPUOffload,
     FullyShardedDataParallel as FSDP,
@@ -28,9 +34,6 @@ from torch.testing._internal.common_utils import (
 
 device_type = torch.device(get_devtype())
 
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(

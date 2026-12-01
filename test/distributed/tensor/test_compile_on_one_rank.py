@@ -10,9 +10,15 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.compiler.config as compiler_config
-import torch.distributed as dist
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.custom_graph_pass import CustomGraphPass

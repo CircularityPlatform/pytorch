@@ -10,6 +10,14 @@ if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+import torch.distributed.rpc as rpc
+
+
+# Windows has no RPC: test/run_test.py leaves this file out there (WINDOWS_BLOCKLIST).
+if not rpc.is_available():
+    print("RPC not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 from torch.testing._internal.common_utils import (
     run_tests,

@@ -14,10 +14,17 @@ Tests the _utils.py metadata infrastructure and microbatch DTensor operations:
 """
 
 import functools
+import sys
 import warnings
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.pipelining._utils import (
     _derive_grad_metas,

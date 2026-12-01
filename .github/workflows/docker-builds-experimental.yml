@@ -8,15 +8,6 @@ name: docker-builds-experimental
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    tags:
-      - ciflow/docker/*
-    paths:
-      - .ci/docker/**
-      - .github/workflows/docker-builds-experimental.yml
-      - .lintrunner.toml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}-${{ github.event_name == 'schedule' }}

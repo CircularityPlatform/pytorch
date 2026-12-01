@@ -4,6 +4,13 @@
 
 import sys
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch.testing._internal.common_distributed import (
@@ -26,7 +33,6 @@ if (
 import triton.language as tl
 from triton.compiler.errors import CompilationError
 
-import torch.distributed as dist
 import torch.distributed._symmetric_memory._shmem_triton as shmem_triton
 from torch._C._distributed_c10d import _ShmemCompareOp, _ShmemSignalOp
 from torch._inductor.runtime.triton_compat import triton

@@ -7,6 +7,13 @@ import sys
 import threading
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import fsspec
 import fsspec.asyn
 import fsspec.implementations.memory
@@ -17,7 +24,6 @@ from fsspec.implementations.cached import (
 from fsspec.implementations.dirfs import DirFileSystem
 
 import torch
-import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 from torch.distributed._shard.metadata import ShardMetadata

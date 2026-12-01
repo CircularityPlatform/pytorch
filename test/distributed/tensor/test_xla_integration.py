@@ -2,10 +2,18 @@
 # Owner(s): ["oncall: distributed"]
 
 import os
+import sys
 import unittest
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import numpy as np
 

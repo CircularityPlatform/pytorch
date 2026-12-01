@@ -2,8 +2,14 @@
 
 import sys
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed._shard import shard_parameter
 from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,

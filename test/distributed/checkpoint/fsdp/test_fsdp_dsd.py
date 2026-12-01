@@ -2,6 +2,14 @@
 
 import contextlib
 import copy
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed.checkpoint as dcp

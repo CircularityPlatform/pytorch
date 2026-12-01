@@ -1,9 +1,16 @@
 # Owner(s): ["module: c10d"]
+import sys
 import unittest
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from functorch import make_fx
 from torch._inductor.decomposition import decompositions
 from torch._inductor.fx_passes.micro_pipeline_tp import (

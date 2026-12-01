@@ -15,8 +15,14 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from unittest import mock, skipIf, skipUnless
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch._C import FileCheck
 from torch._C._autograd import DeviceType

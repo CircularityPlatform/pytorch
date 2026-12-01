@@ -7,17 +7,18 @@ import unittest
 from datetime import timedelta
 from unittest.mock import patch
 
-import torch
-import torch.distributed as c10d
-from torch._C._distributed_c10d import _ProcessGroupWrapper
+import torch.distributed as dist
 
 
-if not c10d.is_available():
-    print("c10d not available, skipping tests", file=sys.stderr)
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
 from test_c10d_common import LOOPBACK
 
+import torch
+import torch.distributed as c10d
+from torch._C._distributed_c10d import _ProcessGroupWrapper
 from torch.testing._internal.common_distributed import (
     create_device,
     MultiProcessTestCase,

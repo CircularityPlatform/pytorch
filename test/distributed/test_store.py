@@ -20,25 +20,26 @@ from datetime import timedelta
 from sys import platform
 from unittest import mock
 
-import torch
 import torch.distributed as dist
-import torch.distributed.distributed_c10d as c10d
-import torch.distributed.rpc as rpc
-from torch.distributed import DistError, DistNetworkError, DistStoreError
-from torch.testing._internal.common_distributed import MultiThreadedTestCase
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    serialTestFile,
-)
 
 
 if not dist.is_available():
-    print("torch.distributed not available, skipping tests", file=sys.stderr)
+    print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+# Windows has no HashStore, and a class below makes one as it is defined.
+if not hasattr(dist, "HashStore"):
+    print("HashStore not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
+import torch.distributed.distributed_c10d as c10d
+import torch.distributed.rpc as rpc
 import torch.testing._internal.common_utils as common
+from torch.distributed import DistError, DistNetworkError, DistStoreError
 from torch.testing._internal.common_distributed import (
     create_tcp_store,
+    MultiThreadedTestCase,
     skip_if_win32,
     tp_transports,
 )
@@ -48,10 +49,12 @@ from torch.testing._internal.common_utils import (
     ADDRESS_IN_USE,
     CONNECT_TIMEOUT,
     HardwareClassification,
+    instantiate_parametrized_tests,
     load_tests,
     parametrize,
     retry_on_connect_failures,
     run_tests,
+    serialTestFile,
     set_warn_always_context,
     TestCase,
 )

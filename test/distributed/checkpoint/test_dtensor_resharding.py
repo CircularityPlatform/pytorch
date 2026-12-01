@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 import logging
+import sys
 from typing import Any
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.checkpoint as dist_cp
 from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.metadata import (

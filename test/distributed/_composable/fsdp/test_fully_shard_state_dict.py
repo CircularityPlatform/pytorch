@@ -2,7 +2,15 @@
 
 import copy
 import functools
+import sys
 from contextlib import nullcontext
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.nn as nn

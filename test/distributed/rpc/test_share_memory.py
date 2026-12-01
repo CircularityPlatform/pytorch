@@ -15,6 +15,13 @@ if not dist.is_available():
     sys.exit(0)
 
 import torch.distributed.rpc as rpc
+
+
+# Windows has no RPC: test/run_test.py leaves this file out there (WINDOWS_BLOCKLIST).
+if not rpc.is_available():
+    print("RPC not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch.multiprocessing.reductions as TorchMpReductions
 from torch import multiprocessing
 from torch.distributed.rpc.api import _use_rpc_pickler

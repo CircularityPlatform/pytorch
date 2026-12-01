@@ -9,8 +9,16 @@ These tests verify that the validation logic correctly detects:
 - Missing rules (ground truth valid but DTensor has no rule)
 """
 
-import torch
+import sys
+
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed._local_tensor import LocalTensorMode
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Replicate

@@ -6,15 +6,15 @@ import re
 import sys
 from functools import partial, wraps
 
-import torch
 import torch.distributed as dist
-from torch.distributed.c10d_logger import _c10d_logger, _exception_logger
 
 
 if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+import torch
+from torch.distributed.c10d_logger import _c10d_logger, _exception_logger
 from torch.testing._internal.common_distributed import DistributedTestBase, TEST_SKIPS
 from torch.testing._internal.common_fsdp import get_devtype
 from torch.testing._internal.common_utils import (

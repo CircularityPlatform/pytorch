@@ -6,8 +6,16 @@
 import ctypes
 import errno
 import os
+import sys
 import unittest
 from contextlib import contextmanager
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor

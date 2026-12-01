@@ -4,15 +4,22 @@
 import contextlib
 import copy
 import functools
+import sys
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch._dynamo
 import torch._dynamo.testing
 import torch.compiler.config
-import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch._C import FileCheck
@@ -2693,8 +2700,6 @@ class outer_fn(torch.nn.Module):
                     props,
                 )
                 mod.__class__ = cls
-                import sys
-
                 sys.modules[cls.__module__].__dict__[cls.__name__] = cls
 
             model.to_empty(device=device)

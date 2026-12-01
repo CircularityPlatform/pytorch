@@ -11,6 +11,13 @@ from functools import wraps
 from typing import ParamSpec, TypeVar
 from unittest import mock, skipIf, SkipTest
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.cuda
 import torch.cuda.nccl as nccl

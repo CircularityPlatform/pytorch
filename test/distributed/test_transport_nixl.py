@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import json
+import sys
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -11,10 +12,16 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from transport_test_utils import TransportTestMixin
 
 import torch
-import torch.distributed as dist
 from torch.distributed._transport import new_transport, wait_all
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (

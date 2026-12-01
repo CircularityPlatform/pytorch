@@ -4,12 +4,19 @@ import contextlib
 import copy
 import functools
 import itertools
+import sys
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed._composable import checkpoint
 from torch.distributed._composable.replicate_with_fsdp import replicate

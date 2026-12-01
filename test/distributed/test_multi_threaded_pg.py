@@ -7,16 +7,16 @@ import threading
 from functools import reduce
 from unittest import skip, SkipTest
 
-import torch
-import torch.autograd
 import torch.distributed as dist
-from torch._C._distributed_c10d import ReduceOp
 
 
 if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+import torch
+import torch.autograd
+from torch._C._distributed_c10d import ReduceOp
 from torch.distributed.distributed_c10d import _World
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,

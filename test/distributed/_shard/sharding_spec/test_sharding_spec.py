@@ -1,6 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 import copy
+import sys
 from dataclasses import dataclass
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.distributed._shard import _shard_tensor, sharded_tensor

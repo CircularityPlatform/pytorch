@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
 import copy
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._composable import replicate
 from torch.distributed._composable.replicate_with_fsdp import (

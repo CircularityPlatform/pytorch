@@ -4,10 +4,18 @@ import asyncio
 import gc
 import multiprocessing
 import os
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.distributed._transport.nixl import NIXLTransport

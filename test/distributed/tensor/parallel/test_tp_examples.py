@@ -2,11 +2,18 @@
 # Owner(s): ["oncall: distributed"]
 
 import itertools
+import sys
 from copy import deepcopy
 from typing import NamedTuple
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn.functional as F
 from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (

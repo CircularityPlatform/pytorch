@@ -1,7 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
-import torch
+import sys
+
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.checkpoint as dist_cp
 from torch.distributed.checkpoint.default_planner import (
     DefaultLoadPlanner,

@@ -14,10 +14,14 @@ on:
         required: true
         type: string
         description: The fields of the environment as JSON, one of the `tests` of the build.
+      machines:
+        required: false
+        type: string
+        description: The machine chosen for each list of collectors, as JSON, under the list's machines with a space between them.
 
 env:
-  # The compiler cache that the builds on main fill. The tests have it as on main, whose
-  # times the plan uses: those that compile C++ extensions do it through sccache.
+  # The compiler cache that the builds on main fill. The tests have it as on main:
+  # those that compile C++ extensions do it through sccache.
   SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
   SCCACHE_REGION: us-east-1
   # The environment's name in the names of files: its fields, with the number of devices
@@ -28,14 +32,23 @@ env:
 
 jobs:
   collect:
-    # With the environment, as its entry names it: the device, and the number of devices
-    # and the mode where the entry has them. The list of a run's jobs shows a job under
-    # its build by what follows the last " / " of its name, which is this.
-    name: collect (${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format(' × {0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format(', {0}', fromJSON(inputs.environment).mode) || '' }})
-    runs-on: ${{ fromJSON(inputs.environment).collector }}
-    outputs:
-      # The entries of the test job, one for each shard of the plan.
-      shards: ${{ steps.plan.outputs.shards }}
+    # Where the entry names collectors: the tests of an entry without them are listed by
+    # the job that builds the wheel (_tci-wheel.yml). Also where no collector was chosen
+    # for it: on the first of its list then.
+    if: ${{ !cancelled() && fromJSON(inputs.environment).collector }}
+    # The environment follows in parentheses, as its entry names it: the device, and the
+    # number of devices and the mode where the entry has them. GitHub adds it, the one
+    # value of the matrix, to a name that uses no value of it. Not an expression in the
+    # name: a job that is skipped is listed by its name as it is written, and this one
+    # is skipped for an entry without collectors. The list of a run's jobs shows a job
+    # under its build by what follows the last " / " of its name, which is this.
+    name: collect
+    strategy:
+      matrix:
+        environment:
+          - ${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format(' × {0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format(', {0}', fromJSON(inputs.environment).mode) || '' }}
+    # The one of its collectors that was chosen for the job, else the first.
+    runs-on: ${{ fromJSON(inputs.machines || '{}')[join(fromJSON(inputs.environment).collector, ' ')] || fromJSON(inputs.environment).collector[0] }}
     # In the image of the build, where the runner starts the job in one. An entry with
     # `docker` starts its container in a step, and macOS and Windows have none.
     container:
@@ -65,14 +78,13 @@ jobs:
       # (.ci/pytorch/macos-test.sh): without one, `env` runs it.
       - if: fromJSON(inputs.build).os == 'macos'
         env:
-          PYTHON: ${{ fromJSON(inputs.build).python }}
+          PYTHON: ${{ fromJSON(inputs.build).python_version }}
         run: |
           pkill "python|conda|ninja|clang" || true
-          minor=$(cut -d. -f1,2 <<< "$PYTHON")
           brew update
-          brew install "python@$minor"
+          brew install "python@$PYTHON"
           VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
-          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$(brew --prefix)/bin/python$PYTHON" -m venv "$VENV_PATH"
           "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
           echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
           echo "$VENV_PATH/bin" >> "$GITHUB_PATH"
@@ -95,39 +107,8 @@ jobs:
           call conda activate py_tmp || exit /b 1
           call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           python -c "import json, os; was = json.load(open(os.environ['RUNNER_TEMP'] + '/tci-before.json')); new = {k: v for k, v in os.environ.items() if was.get(k) != v and k.isidentifier()} | {'DISTUTILS_USE_SDK': '1'}; open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(''.join(f'{k}={v}\n' for k, v in new.items()))"
-      # An entry with `docker`: its image is fetched while the build runs.
-      - if: fromJSON(inputs.environment).docker
-        env:
-          IMAGE: ${{ fromJSON(inputs.environment).docker }}
-        run: docker pull "$IMAGE"
-      # The job starts with the build, which runs meanwhile and leaves a word beside
-      # its wheel: `built` once the wheel is uploaded, or `failed` and the attempt of
-      # the run that it failed in. With python3, which every runner has: main's jobs
-      # get their id with it (.github/actions/get-workflow-job-id).
-      - timeout-minutes: 120
-        env:
-          STATE: https://gha-artifacts.s3.amazonaws.com/${{ github.repository }}/${{ github.run_id }}/${{ env.WHEEL }}-state/tci-state
-        run: |
-          python3 - <<'EOF'
-          import os, sys, time, urllib.request
-          said = None
-          while True:
-              try:
-                  state = urllib.request.urlopen(os.environ["STATE"]).read().decode().strip()
-              except OSError as error:
-                  state = f"no word yet: {error}"
-              if state != said:
-                  print(state, flush=True)
-              said = state
-              if state == "built":
-                  break
-              if state == "failed " + os.environ["GITHUB_RUN_ATTEMPT"]:
-                  sys.exit("the build failed: there is no wheel to list the tests against")
-              time.sleep(10)
-          EOF
-      # Linux only, and after the wait, since the role is for an hour: the machines of
-      # macOS and Windows have a role of their own, which reaches the wheel and the
-      # bucket of the reports, as main's jobs there use it.
+      # Linux only: the machines of macOS and Windows have a role of their own, which
+      # reaches the wheel and the bucket of the reports, as main's jobs there use it.
       - if: fromJSON(inputs.build).os == 'linux'
         uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
         with:
@@ -180,25 +161,14 @@ jobs:
           MARKERS: ${{ fromJSON(inputs.environment).markers }}
         run: |
           "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci collect --markers "$MARKERS" --output tci-tests.json.gz
-      # Shards of about 20 minutes, from the times of the environment, of as many test
-      # files at a time as the entry says. shard checks the fields that a report of its
-      # tests has too (os, cpu_architecture, accelerator, device_count) against the
-      # machine. A job of the test matrix has the fields of the build and of the entry.
-      - id: plan
-        env:
-          BUILD: ${{ inputs.build }}
-          FIELDS: ${{ inputs.environment }}
-          # Git's bash on Windows rewrites an argument in which it sees a path: not these.
-          MSYS_NO_PATHCONV: 1
-        run: |
-          "${IN:-env}" python -m tools.tci shard --tests tci-tests.json.gz --times "tools/tci/times/$NAME.json" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
-          cat tci-shards >> "$GITHUB_OUTPUT"
-      - uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+      # The list, for the job that plans the shards. Kept for a day, like the wheel and
+      # the plan: a job that is run again later needs the whole run again.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: tci-${{ env.NAME }}
-          path: tci-*.json*
-          s3-bucket: gha-artifacts
+          name: tci-tests-${{ env.NAME }}
+          path: tci-tests.json.gz
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
       # An entry with `docker`: the checkout is the runner's again, whose last steps
       # clean it up.
@@ -210,49 +180,159 @@ jobs:
         run: |
           if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi
 
-  test:
+  plan-shards:
     needs: collect
-    name: shard ${{ matrix.shard }} (${{ matrix.device }}${{ matrix.device_count && format(' × {0}', matrix.device_count) || '' }}${{ matrix.mode && format(', {0}', matrix.mode) || '' }})
+    # Also where `collect` was skipped: the job that built the wheel has the list then.
+    if: ${{ !cancelled() && (needs.collect.result == 'success' || needs.collect.result == 'skipped') }}
+    # The shards of the environment, planned right before they run: by how far the run
+    # is, and by the queues of the entry's testers at this moment, as HUD has them. On
+    # a machine of GitHub's and in GitHub's environment `tci` (not one of the table),
+    # which holds the token that HUD asks for: no job that runs tests has it.
+    # Named as `collect` is: listed as `plan-shards` where it is skipped, after a list
+    # that failed.
+    name: plan-shards
+    strategy:
+      matrix:
+        environment:
+          - ${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format(' × {0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format(', {0}', fromJSON(inputs.environment).mode) || '' }}
+    runs-on: ubuntu-24.04
+    environment: tci
+    outputs:
+      # Of each shard of the plan: its number and its tester.
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tci-tests-${{ env.NAME }}
+      # Shards from the times of the environment, of as many test files at a time as the
+      # entry says. They are as long as lets their jobs end an hour after the start of
+      # the run, what jobs have waited for their tester included (the tool's --goal):
+      # an environment that is planned late has short shards, the others need not end
+      # before it. From its creation to its first test a job has 5 minutes, or the
+      # seconds that the entry says (`setup`). The plan aims at 15 to 30 minutes for a
+      # shard, and at 20 where the start of the run or the queues have no answer. They
+      # go to the first of the entry's testers, unless jobs have waited 15 minutes for
+      # it: then to the first of the others that is free, else to the one for which
+      # jobs have waited least. A tester is free while fewer than two jobs have waited
+      # 5 minutes for it. Where theirs is not, or a shard's first test would not
+      # start within the hour, the plan aims at 20 minutes or more.
+      # The times are those of the environment's runs in the last 7 days, and of an
+      # environment that has none those of its files on every machine: the ci database
+      # has each run of a test, and answers through Grafana.
+      # shard checks the fields that a report of its tests has too (os, cpu_architecture,
+      # accelerator, device_count) against the machine that listed them. It writes, for
+      # each shard, its number and its tester.
+      - id: plan
+        env:
+          BUILD: ${{ inputs.build }}
+          FIELDS: ${{ inputs.environment }}
+          # HUD tells its queues to a job that has this token, GitHub when the run
+          # started to one that has its own, Grafana which machines take no job,
+          # as during maintenance, and how long the tests took, to one that has
+          # the third.
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+        run: |
+          python3 -m tools.tci shard --tests tci-tests.json.gz --queue "${{ join(fromJSON(inputs.environment).tester, ' ') }}" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} ${{ fromJSON(inputs.environment).setup && format('--setup {0}', fromJSON(inputs.environment).setup) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
+          cat tci-shards >> "$GITHUB_OUTPUT"
+      # The plan, for the jobs that run its shards.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tci-plan-${{ env.NAME }}
+          path: tci-plan.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  test:
+    needs: plan-shards
+    # Said in full: GitHub would skip the job with `collect`.
+    if: ${{ !cancelled() && needs.plan-shards.result == 'success' }}
+    # The shard's number, then the environment as `collect` has it: `test 3 (cuda)`.
+    # GitHub adds nothing to a name that uses the matrix. Where the job is skipped,
+    # after a plan that failed, it is listed by this line as it is written.
+    name: test ${{ matrix.shard }} (${{ matrix.environment }})
     strategy:
       fail-fast: false
       matrix:
-        # A job for each shard: the entries the plan wrote.
-        include: ${{ fromJSON(format('[{0}]', needs.collect.outputs.shards)) }}
-    runs-on: ${{ matrix.tester }}
-    # A shard is planned to take 20 minutes: a job that is not done after 30 fails, or
-    # after the minutes of an entry whose jobs take longer to get to the tests.
-    timeout-minutes: ${{ matrix.shard_timeout_minutes || 30 }}
+        environment:
+          - ${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format(' × {0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format(', {0}', fromJSON(inputs.environment).mode) || '' }}
+        # A job for each shard of the plan: their numbers.
+        shard: ${{ fromJSON(needs.plan-shards.outputs.shards || '[]').*.shard }}
+    # The one of the entry's testers that the plan has for the shard.
+    runs-on: ${{ fromJSON(needs.plan-shards.outputs.shards)[matrix.shard].tester }}
+    # The plan aims at 30 minutes at most for a shard, and a test file has 45 at most
+    # (tools/tci/run.py): a job that is not done after 75 fails.
+    timeout-minutes: 75
     container:
-      image: ${{ !matrix.docker && matrix.image || '' }}
+      image: ${{ !fromJSON(inputs.environment).docker && fromJSON(inputs.build).image || '' }}
     defaults:
       run:
         shell: bash
     steps:
-      - if: matrix.os == 'windows'
+      - if: fromJSON(inputs.build).os == 'windows'
         run: |
           git config --global core.longpaths true
           git config --global core.symlinks true
           git config --global core.ignorecase false
           git config --global core.fsmonitor false
-      - if: matrix.os == 'linux'
+      # Windows: the tree on the machine's own disk, as in _tci-wheel.yml.
+      - if: fromJSON(inputs.build).os == 'windows'
+        shell: powershell
+        # Not in the workspace, which is deleted for a moment.
+        working-directory: ${{ runner.temp }}
+        run: |
+          $workspace = $env:GITHUB_WORKSPACE
+          $above = Split-Path $workspace
+          try {
+            $disk = Get-Disk | Where-Object FriendlyName -like '*EC2 NVMe*' |
+              Where-Object PartitionStyle -eq 'RAW' | Select-Object -First 1
+            if (-not $disk) {
+              Write-Host 'the workspace stays: the machine has no disk of its own left'
+              exit 0
+            }
+            [IO.Directory]::Delete($workspace)
+            $new = $disk | Initialize-Disk -PartitionStyle GPT -PassThru |
+              New-Partition -UseMaximumSize
+            $new | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+            $new | Add-PartitionAccessPath -AccessPath $above
+            $mounted = $true
+            New-Item -ItemType Directory -Path $workspace | Out-Null
+            $resolve = 'import os, sys; print(os.path.realpath(sys.argv[1]))'
+            $real = C:\Jenkins\Miniconda3\python.exe -c $resolve $workspace
+            if ($real -ne $workspace) { throw "Python finds the workspace at $real" }
+            Write-Host "the workspace is on disk $($disk.Number), $($disk.FriendlyName)"
+          } catch {
+            Write-Host "::warning::the workspace stays on the system disk: $_"
+            if ($mounted) {
+              $new | Remove-PartitionAccessPath -AccessPath $above -Confirm:$false
+            }
+          }
+          New-Item -ItemType Directory -Force -Path $workspace | Out-Null
+          # Not Python's exit code, with which GitHub would end the step.
+          exit 0
+      - if: fromJSON(inputs.build).os == 'linux'
         uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
         with:
           role-to-assume: arn:aws:iam::308535385114:role/arc
           aws-region: us-east-1
-      - if: matrix.os == 'linux'
+      - if: fromJSON(inputs.build).os == 'linux'
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       # macOS, as above.
-      - if: matrix.os == 'macos'
+      - if: fromJSON(inputs.build).os == 'macos'
         env:
-          PYTHON: ${{ matrix.python }}
+          PYTHON: ${{ fromJSON(inputs.build).python_version }}
         run: |
           pkill "python|conda|ninja|clang" || true
-          minor=$(cut -d. -f1,2 <<< "$PYTHON")
           brew update
-          brew install "python@$minor"
+          brew install "python@$PYTHON"
           VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
-          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$(brew --prefix)/bin/python$PYTHON" -m venv "$VENV_PATH"
           "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
           echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
           echo "$VENV_PATH/bin" >> "$GITHUB_PATH"
@@ -260,11 +340,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/tci-in"
           echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
       # Windows, as above.
-      - if: matrix.os == 'windows'
+      - if: fromJSON(inputs.build).os == 'windows'
         uses: ./.github/actions/setup-win
         with:
           cuda-version: cpu
-      - if: matrix.os == 'windows'
+      - if: fromJSON(inputs.build).os == 'windows'
         shell: cmd
         run: |
           C:\Jenkins\Miniconda3\envs\py_tmp\python -c "import json, os; json.dump(dict(os.environ), open(os.environ['RUNNER_TEMP'] + '/tci-before.json', 'w'))" || exit /b 1
@@ -277,17 +357,16 @@ jobs:
           name: ${{ env.WHEEL }}
           path: dist
           s3-bucket: gha-artifacts
-      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: tci-${{ env.NAME }}
-          s3-bucket: gha-artifacts
+          name: tci-plan-${{ env.NAME }}
       # The job's id, by which the reports of the tests name the job. It is
       # job.check_run_id, written so that the actionlint pinned here (1.7.7) accepts it.
       - run: echo "JOB_ID=${{ fromJSON(toJSON(job)).check_run_id }}" >> "$GITHUB_ENV"
       # An entry with `docker`, as above.
-      - if: matrix.docker
+      - if: fromJSON(inputs.environment).docker
         env:
-          IMAGE: ${{ matrix.docker }}
+          IMAGE: ${{ fromJSON(inputs.environment).docker }}
         run: |
           devices="--device /dev/dri"
           if [ -f /etc/podinfo/gha-render-devices ]; then devices=$(cat /etc/podinfo/gha-render-devices); fi
@@ -306,17 +385,17 @@ jobs:
           chmod +x "$RUNNER_TEMP/tci-in"
           echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
       # As above.
-      - if: matrix.os != 'windows'
+      - if: fromJSON(inputs.build).os != 'windows'
         run: |
-          "${IN:-env}" python -m pip install dist/*.whl ${{ matrix.test_packages }}
-      - if: matrix.os == 'windows'
+          "${IN:-env}" python -m pip install dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
+      - if: fromJSON(inputs.build).os == 'windows'
         run: |
           python -m pip install uv
-          python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ matrix.test_packages }}
+          python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
       # The test files of this shard, as many at a time as the plan has for it. Each
       # writes a report of its test runs to test/torchci-reports.
       - run: |
-          "${IN:-env}" ${{ matrix.variables }} python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
+          "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
       # The reports, also of a shard that failed, under the key the test pages of the HUD
       # are filled from: https://hud.pytorch.org/tests/pytorch/pytorch/commit/<sha>
       - if: always()
@@ -327,9 +406,9 @@ jobs:
           s3-prefix: torchci-reports/${{ github.repository }}/${{ github.run_id }}/${{ env.JOB_ID }}
           retention-days: 14
           if-no-files-found: error
-      - if: always() && matrix.docker
+      - if: always() && fromJSON(inputs.environment).docker
         run: docker exec tci sudo chown -R "$(id -u)" /var/lib/jenkins/workspace
       # macOS, as above.
-      - if: always() && matrix.os == 'macos'
+      - if: always() && fromJSON(inputs.build).os == 'macos'
         run: |
           if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi

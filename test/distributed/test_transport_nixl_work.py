@@ -1,8 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
 import asyncio
+import sys
 from datetime import timedelta
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from torch.distributed._transport import wait_all
 from torch.distributed._transport.nixl._work import _PollingWork

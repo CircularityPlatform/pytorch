@@ -2,7 +2,15 @@
 
 import copy
 import os
+import sys
 import tempfile
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from test_c10d_spawn import _torch_dist_nn_available, TestDistributedNNFunctions
 

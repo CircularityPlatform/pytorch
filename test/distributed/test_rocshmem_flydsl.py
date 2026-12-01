@@ -6,6 +6,13 @@ import functools
 import sys
 import unittest
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch.testing._internal.common_distributed import (
@@ -29,7 +36,6 @@ if (
     sys.exit(0)
 
 
-import torch.distributed as dist
 import torch.distributed._symmetric_memory._rocshmem_flydsl as rocshmem_flydsl
 
 

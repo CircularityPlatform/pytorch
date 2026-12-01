@@ -1,12 +1,19 @@
 # Owner(s): ["oncall: distributed"]
 
 import os
+import sys
 import unittest
 from datetime import timedelta
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import WorkResult
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,

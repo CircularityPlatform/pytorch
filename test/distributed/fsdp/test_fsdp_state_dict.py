@@ -9,9 +9,15 @@ from copy import deepcopy
 from functools import partial
 from typing import Any
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.nn as nn
-from torch import distributed as dist
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,
     Shard,
@@ -71,10 +77,6 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_DEV_DBG_ASAN,
 )
 
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(

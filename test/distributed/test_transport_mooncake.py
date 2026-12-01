@@ -4,12 +4,20 @@ import asyncio
 import ctypes
 import itertools
 import os
+import sys
 import threading
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from transport_test_utils import TransportTestMixin
 

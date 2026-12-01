@@ -8,7 +8,15 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import sys
 from unittest.mock import MagicMock, patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from torch.distributed.launcher.api import launch_agent, LaunchConfig
 from torch.testing._internal.common_utils import (

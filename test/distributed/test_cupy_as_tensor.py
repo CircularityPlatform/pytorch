@@ -3,7 +3,15 @@
 # To run:
 # python test/distributed/test_cupy_as_tensor.py
 
+import sys
 from dataclasses import dataclass
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor

@@ -4,8 +4,16 @@
 import functools
 import logging
 import statistics
+import sys
 import time
 from collections import namedtuple
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.distributed.device_mesh import init_device_mesh

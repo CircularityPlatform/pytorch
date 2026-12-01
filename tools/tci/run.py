@@ -48,14 +48,17 @@ TEST_DIR = Path(__file__).resolve().parents[2] / "test"
 # pytest.ini's summary and a line in it for each of those runs: RERUN <test>.
 RUN = ["--use-pytest", "-v", "-p", "no:xdist", "--reruns=2", "-rEfXR"]
 # The lists of the tests that main skips: the slow ones (test/slow_tests.json) and
-# those an issue disabled. The times of the plan are main's, so they assume both.
+# those an issue disabled.
 SKIP = ["--import-slow-tests", "--import-disabled-tests"]
 # Where each file writes the report of its test runs (torch/testing/_internal/torchci).
 # The HUD's test pages show them once the job has uploaded them, under its id in JOB_ID.
 REPORTS = f"--save-torchci-reports={TEST_DIR / 'torchci-reports'}"
-# What main's test jobs set and tests rely on: test_serialization.py checks the first,
-# and the runner's cache of Hugging Face models is read-only, so nothing is downloaded.
-ENVIRONMENT = {"TORCH_SERIALIZATION_DEBUG": "1", "TRANSFORMERS_OFFLINE": "1"}
+# What main's test jobs set and tests rely on: test_serialization.py checks the first.
+# Where the runner has its cache of Hugging Face models, which is read-only, nothing
+# is downloaded, as on main (_linux-test.yml): elsewhere a test fetches its model.
+ENVIRONMENT = {"TORCH_SERIALIZATION_DEBUG": "1"}
+if Path("/mnt/hf_cache").is_dir():
+    ENVIRONMENT["TRANSFORMERS_OFFLINE"] = "1"
 # Held to print, so that the lines of a file stay together.
 PRINTING = threading.Lock()
 # The line of pytest's summary for a run of a test that was repeated.
@@ -141,18 +144,20 @@ def run(args: argparse.Namespace) -> None:
     plan = json.loads(Path(args.plan).read_text())
     shard = plan["shards"][args.shard]
     alone, lanes = shard["alone"], shard["lanes"]
+    # Longer shards have longer files: a file's limit grows with them.
+    limit = max(args.timeout, round(1.5 * plan["target"]))
     # The tests an issue disabled, fetched into test/ as run_test.py fetches them.
     get_disabled_tests(str(TEST_DIR))
-    # As .ci/pytorch/test.sh sets it on main, where the plan's times are from: with a
-    # thread per CPU in each, files side by side keep each other waiting. With fewer
-    # than 4 threads sums are added in another order, which changes results.
+    # As .ci/pytorch/test.sh sets it on main: with a thread per CPU in each, files
+    # side by side keep each other waiting. With fewer than 4 threads sums are added
+    # in another order, which changes results.
     threads = max(4, cpus() // (len(lanes) + 1))
     env = {"OMP_NUM_THREADS": str(threads), **os.environ, **ENVIRONMENT}
     # Unbuffered, so that a file that crashes or hangs leaves its last lines.
     env["PYTHONUNBUFFERED"] = "1"
     # A plan for a machine with a GPU would pass on one without: the tests of the
     # device are not there to fail.
-    planned_for = plan["times"]["configurations"][0]["environment"]
+    planned_for = plan["environment"]
     if planned_for["device_count"] and not fresh(env)[1]["device_count"]:
         sys.exit(f"the plan is for {planned_for['device_name']}: no device here")
     failed: list[str] = []
@@ -201,7 +206,7 @@ def run(args: argparse.Namespace) -> None:
         key, step, test, alone, lost = scratch.name, "--sc", "", 0, []
         with open(scratch / "printed", "wb") as printed:
             while True:
-                left = args.timeout - (time.monotonic() - began)
+                left = limit - (time.monotonic() - began)
                 # As on main (test/run_test.py): the first test that fails its runs
                 # ends the process. Not once the file has failed: the rest of its
                 # tests then run to the last.
@@ -211,7 +216,7 @@ def run(args: argparse.Namespace) -> None:
                     break
                 last, ended = test, "failed" if code == 1 else f"exit code {code}"
                 if code not in PYTEST:
-                    test, ended = unended(key, code, args.timeout)
+                    test, ended = unended(key, code, limit)
                 elif step != "--rs":
                     test = in_flight(key)
                 # No test in flight, or the same as before: no way on.
@@ -230,7 +235,7 @@ def run(args: argparse.Namespace) -> None:
                 printed.flush()
         how = "passed"
         if code is None:
-            how = f"FAILED, no end after {args.timeout}s"
+            how = f"FAILED, no end after {limit}s"
         elif lost:
             how = f"FAILED, no passing run of {', '.join(lost)}"
         elif code:

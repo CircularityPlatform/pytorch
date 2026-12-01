@@ -3,10 +3,18 @@
 import copy
 import logging
 import os
+import sys
 import weakref
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from unittest import mock
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from model_registry import (
     ConditionalGradStack,
@@ -24,7 +32,6 @@ from schedule_registry import (
 )
 
 import torch
-import torch.distributed as dist
 import torch.distributed.config as dist_config
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard

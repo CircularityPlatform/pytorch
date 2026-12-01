@@ -6,10 +6,16 @@ import signal
 import sys
 from unittest.mock import Mock, patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed.checkpoint._async_process_executor as async_process_executor
 import torch.testing._internal.common_utils as common
-from torch import distributed as dist
 from torch.distributed.checkpoint._async_process_executor import (
     _AsyncCheckpointProcess,
     _ProcessBasedAsyncCheckpointExecutor,

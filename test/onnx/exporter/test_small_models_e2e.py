@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import sys
 import unittest
 
-import onnx
 
+if importlib.util.find_spec("transformers") is None:
+    print("transformers not installed, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import onnx
 import onnx_ir as ir
 import pytest
 import transformers

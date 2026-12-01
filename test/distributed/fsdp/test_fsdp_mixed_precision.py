@@ -9,11 +9,17 @@ from itertools import product
 from typing import Any
 from unittest import mock
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.cuda.nccl as nccl
 import torch.nn as nn
 import torch.nn.functional as F
-from torch import distributed as dist
 from torch.distributed.fsdp import (
     BackwardPrefetch,
     CPUOffload,
@@ -61,10 +67,6 @@ skipIfNoTorchVision = skip_but_pass_in_sandcastle_if(
     not HAS_TORCHVISION, "no torchvision"
 )
 
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(

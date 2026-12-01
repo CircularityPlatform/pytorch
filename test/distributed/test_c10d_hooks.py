@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import HookOpName
 from torch.distributed._hooks.collective_annotations import (
     register_collective_annotation_hooks,

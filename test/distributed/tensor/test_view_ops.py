@@ -4,10 +4,17 @@
 import contextlib
 import itertools
 import math
+import sys
 from typing import cast
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch import rand, randn, Tensor
 from torch.distributed.tensor import (
     DeviceMesh,

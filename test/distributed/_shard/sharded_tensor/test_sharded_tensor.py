@@ -7,8 +7,14 @@ import math
 import pickle
 import sys
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed import distributed_c10d, rpc
 from torch.distributed._shard import sharded_tensor
 from torch.distributed._shard.api import (

@@ -2,12 +2,19 @@
 
 import contextlib
 import functools
+import sys
 import unittest
 from collections.abc import Callable
 from copy import deepcopy
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch import _inductor as inductor, nn
 from torch._C import FileCheck
 from torch._dynamo import compiled_autograd

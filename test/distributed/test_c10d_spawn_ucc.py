@@ -1,6 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
 
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from test_c10d_spawn import _torch_dist_nn_available, TestDistributedNNFunctions
 
 import torch.distributed as c10d

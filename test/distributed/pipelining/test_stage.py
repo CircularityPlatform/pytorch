@@ -3,16 +3,23 @@
 
 import copy
 import os
+import sys
 import tempfile
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError
 from unittest import mock
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from model_registry import ExampleCode, ModelWithKwargs, MultiMLP
 
 import torch
-import torch.distributed as dist
 import torch.distributed.pipelining._p2p as p2p_module
 import torch.distributed.pipelining.stage as stage_module
 from torch._dynamo.testing import CompileCounter

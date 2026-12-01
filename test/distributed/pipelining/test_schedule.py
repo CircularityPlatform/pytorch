@@ -4,8 +4,16 @@ import copy
 import csv
 import logging
 import os
+import sys
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from model_registry import MultiMLP
 
