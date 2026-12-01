@@ -836,6 +836,29 @@ bool CublasltValidateAlgo(
       check_result.workspaceSize <= problem.workspace_size();
 }
 
+// With fp16/bf16 Split-K algorithms, the bias epilogue adds the bias to A @ B
+// already rounded to the output dtype. Under the same conditions as here,
+// gemm_and_bias passes the bias as a C operand instead (see CUDABlas.cpp).
+// These candidates always use the epilogue, so they exclude Split-K, and only
+// Default, through gemm_and_bias, can still use the heuristic's top choice.
+template <typename ParamsT>
+bool CublasltExcludesSplitK(const ParamsT* /*params*/) {
+  return false;
+}
+
+template <typename T>
+bool CublasltExcludesSplitK(const GemmAndBiasParams<T>* params) {
+#if CUDA_VERSION < 13040
+  if constexpr (
+      std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    return params->bias != nullptr && params->alpha != 0 &&
+        at::cuda::blas::detail::getCublasLtTypeInfo<T>().compute_type !=
+        CUBLAS_COMPUTE_16F;
+  }
+#endif
+  return false;
+}
+
 template <typename T>
 struct CublasltStandardGemmProblemFactory {
   template <typename ParamsT>
@@ -861,6 +884,10 @@ class CublasltMatmulOp : public Callable<ParamsT> {
       : name_(std::move(name)), config_(config) {}
 
   TuningStatus Call(const ParamsT* params) override {
+    if (config_.has_value() && config_->splitk > 1 &&
+        CublasltExcludesSplitK(params)) {
+      return FAIL;
+    }
     auto problem = problem_factory_(params);
     if (problem.workspace() == nullptr && problem.workspace_size() != 0) {
       return FAIL;
@@ -907,10 +934,19 @@ class CublasltMatmulOp : public Callable<ParamsT> {
 
 template <typename ProblemT>
 std::vector<std::pair<std::string, CublasltAlgoConfig>>
-GetCublasltHeuristicCandidates(const ProblemT& problem) {
+GetCublasltHeuristicCandidates(const ProblemT& problem, bool exclude_splitk) {
   std::vector<std::pair<std::string, CublasltAlgoConfig>> ret;
   if (problem.workspace() == nullptr && problem.workspace_size() != 0) {
     return ret;
+  }
+  if (exclude_splitk) {
+    // Excluded Split-K algorithms would otherwise take requested slots.
+    const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        problem.preference(),
+        CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+        &mask,
+        sizeof(mask)));
   }
 
   std::vector<cublasLtMatmulHeuristicResult_t> heuristic_results(
@@ -962,7 +998,8 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
     std::vector<std::string> candidate_names{"Default"};
     auto problem = problem_factory_(params);
-    for (auto&& [name, config] : GetCublasltHeuristicCandidates(problem)) {
+    for (auto&& [name, config] :
+         GetCublasltHeuristicCandidates(problem, CublasltExcludesSplitK(params))) {
       if (!this->HasOp(name)) {
         this->RegisterOp(
             name,
@@ -986,12 +1023,18 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
   bool RegisterOpForResult(
       const ResultEntry& result,
-      const ParamsT* /*params*/) override {
+      const ParamsT* params) override {
     const auto name = result.GetKey();
+    const auto config = CublasltAlgoConfigFromName(name);
+    // A stored Split-K entry that is now excluded falls back to Default.
+    if (config.has_value() && config->splitk > 1 &&
+        CublasltExcludesSplitK(params)) {
+      return false;
+    }
     if (this->HasOp(name)) {
       return true;
     }
-    if (!CublasltAlgoConfigFromName(name).has_value()) {
+    if (!config.has_value()) {
       return false;
     }
     this->RegisterOp(
