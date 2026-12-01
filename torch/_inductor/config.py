@@ -1721,7 +1721,7 @@ def decide_compile_threads() -> int:
        setting this to 1 to make pdb happy.
     2. Set to 1 on win32 unless it is a ROCm build with Triton
     3. Set to 1 in fbcode unless parallel compile is enabled internally.
-    4. Decide by the number of CPU cores, capped at 32 (16 on Windows).
+    4. Decide by the number of CPU cores, capped at 32 (8 on Windows).
     """
     import logging
 
@@ -1744,8 +1744,8 @@ def decide_compile_threads() -> int:
         cpu_count = torch._utils.cpu_count()
         if not cpu_count:
             raise AssertionError(f"expected nonzero cpu_count, got {cpu_count}")
-        # Windows spawns each worker (no fork CoW) at ~1.6 GB commit, which unified-memory GPUs share.
-        max_threads = 16 if torch._utils.IS_WINDOWS else 32
+        # Windows spawns each worker (no fork CoW) at ~1.1 GB commit, which unified-memory GPUs share.
+        max_threads = 8 if torch._utils.IS_WINDOWS else 32
         compile_threads = min(max_threads, cpu_count)
         log.info("compile_threads set to %d", compile_threads)
 
