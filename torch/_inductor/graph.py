@@ -1557,6 +1557,12 @@ class GraphLowering(torch.fx.Interpreter):
         self.graph_input_names.append(target)
         self.graph_input_storage_offsets[target] = storage_offset
         self.graph_inputs_original[target] = tensor.data.data  # type: ignore[union-attr]
+        self.register_lazy_buffer(target, example)
+        if self.is_negative_buffer(target) or self.is_conjugate_buffer(target):
+            self.preserve_input_alignment(
+                (target,),
+                reason="lazy tensor bits require original input storage",
+            )
         if self.current_node.users:  # cudagraphs should work with an unused CPU input
             self.add_device_info(example.device)
 

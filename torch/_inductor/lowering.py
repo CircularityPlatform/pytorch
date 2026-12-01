@@ -9370,6 +9370,18 @@ def sum_(x, axis=None, keepdims=False, *, dtype=None):
         and (x.get_dtype().is_floating_point or x.get_dtype().is_complex)
         and (dtype is None or dtype.is_floating_point or dtype.is_complex)
     ):
+        if (
+            dtype is None
+            or dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        ) and x.get_dtype() in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            from .kernel.cuda_native_sum import cuda_native_sum
+
+            return cuda_native_sum(x, axis, keepdims, dtype)
         node = V.graph.current_node
         if (
             node is not None
@@ -9649,6 +9661,13 @@ def _complex_from_parts(
 
 def _complex_scale(sr, si, x, y):
     return ops.fma(sr, x, ops.neg(ops.mul(si, y))), ops.fma(sr, y, ops.mul(si, x))
+
+
+def _inf_unit(x, one, zero):
+    return ops.copysign(ops.where(ops.isinf(x), one, zero), x)
+
+
+pointwise_add = add
 
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
