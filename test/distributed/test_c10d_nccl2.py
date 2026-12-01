@@ -770,6 +770,353 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             self.assertTrue(work.is_completed())
 
 
+class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "nccl2"
+
+    def setUp(self) -> None:
+        super().setUp()
+        torch.cuda.set_device(self.rank)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize(
+        "collective", ["all_reduce", "all_gather", "reduce_scatter", "all_to_all"]
+    )
+    @parametrize("device_window", [False, True])
+    @parametrize("async_ops", [False, True])
+    @parametrize("capture", [False, True])
+    def test_coalesced_collectives(
+        self, device, collective, device_window, async_ops, capture
+    ) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        if collective == "all_to_all" and not device_window:
+            self.skipTest("all_to_all uses device-based coalescing")
+        inputs = []
+        outputs = []
+        expected = []
+        for i in range(8):
+            count = 32 * self.world_size if collective == "reduce_scatter" else 32
+            if collective == "all_to_all":
+                count *= self.world_size
+            tensor = torch.full((count,), self.rank + i + 1.0, device=device)
+            inputs.append(tensor)
+            if collective == "all_reduce":
+                output = tensor
+            elif collective == "all_gather":
+                output = torch.empty(count * self.world_size, device=device)
+            else:
+                output_count = 32 if collective == "reduce_scatter" else count
+                output = torch.empty(output_count, device=device)
+            outputs.append(output)
+            if collective in ("all_reduce", "reduce_scatter"):
+                value = (
+                    self.world_size * (self.world_size + 1) / 2 + self.world_size * i
+                )
+                expected.append(torch.full_like(output, value))
+            else:
+                expected.append(
+                    torch.cat(
+                        [
+                            torch.full((32,), rank + i + 1.0, device=device)
+                            for rank in range(self.world_size)
+                        ]
+                    )
+                )
+
+        def issue():
+            with dist._coalescing_manager(
+                device=torch.device(device) if device_window else None,
+                async_ops=async_ops,
+            ) as cm:
+                for source, output in zip(inputs, outputs):
+                    if collective == "all_reduce":
+                        dist.all_reduce(source)
+                    elif collective == "all_gather":
+                        dist.all_gather_into_tensor(output, source)
+                    elif collective == "reduce_scatter":
+                        dist.reduce_scatter_tensor(output, source)
+                    else:
+                        dist.all_to_all_single(output, source)
+            if async_ops:
+                cm.wait()
+
+        # Allocate and initialize outside the window; exercise waits on another stream.
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            issue()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        self.assertEqual(outputs, expected)
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                issue()
+            for _ in range(2):
+                for i, tensor in enumerate(inputs):
+                    tensor.fill_(self.rank + i + 1.0)
+                graph.replay()
+                self.assertEqual(outputs, expected)
+            graph.reset()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_work_pending_until_group_end(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensors = [torch.full((32,), self.rank + 1.0, device=device) for _ in range(2)]
+        refs = [weakref.ref(tensor) for tensor in tensors]
+        pg._start_coalescing(torch.device(device))
+        try:
+            first = dist.all_reduce(tensors[0], async_op=True)
+            second = dist.all_reduce(tensors[1], async_op=True)
+            self.assertFalse(first.is_completed())
+            self.assertFalse(second.get_future_result().done())
+            self.assertTrue(first.wait())
+            self.assertFalse(first.is_completed())
+            future = first.get_future()
+            self.assertFalse(future.done())
+            del tensors
+            self.assertTrue(all(ref() is not None for ref in refs))
+        finally:
+            window = pg._end_coalescing(torch.device(device))
+        window.wait()
+        first.wait()
+        second.wait()
+        value = self.world_size * (self.world_size + 1) / 2
+        expected = torch.full((32,), value, device=device)
+        self.assertEqual(first.result()[0], expected)
+        self.assertEqual(future.wait(), [expected])
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_sync_window_retains_input(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        source = torch.full((32,), self.rank + 1.0, device=device)
+        source_ref = weakref.ref(source)
+        output = torch.empty(32 * self.world_size, device=device)
+        pg._start_coalescing(device)
+        try:
+            dist.all_gather_into_tensor(output, source)
+            del source
+            self.assertIsNotNone(source_ref())
+        finally:
+            work = pg._end_coalescing(device)
+        work.wait()
+        expected = torch.cat(
+            [
+                torch.full((32,), rank + 1.0, device=device)
+                for rank in range(self.world_size)
+            ]
+        )
+        self.assertEqual(output, expected)
+        self.assertIsNone(source_ref())
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_coalesced_validation_error_closes_group(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(32, device=device)
+        invalid = torch.ones(4, 2, device=device).t()
+        opts = AllreduceCoalescedOptions()
+        with self.assertRaisesRegex(ValueError, "Tensors must be contiguous"):
+            pg.allreduce_coalesced([tensor, invalid], opts)
+        torch.cuda.synchronize(device)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+        tensor.fill_(1)
+        dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("failure", ["body", "validation", "mixed_ops"])
+    def test_device_window_exception_cleanup(self, device, failure) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(32, device=device)
+        invalid = torch.ones(4, 2, device=device).t()
+        output = torch.empty(32 * self.world_size, device=device)
+        error = (
+            "body failure"
+            if failure == "body"
+            else (
+                "Tensors must be contiguous"
+                if failure == "validation"
+                else "mixed types"
+            )
+        )
+        with self.assertRaisesRegex((RuntimeError, ValueError), error):
+            with dist._coalescing_manager(device=device):
+                dist.all_reduce(tensor)
+                if failure == "body":
+                    raise RuntimeError("body failure")
+                if failure == "validation":
+                    dist.all_reduce(invalid)
+                else:
+                    dist.all_gather_into_tensor(output, tensor)
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+        # Exercise both ordinary issuance and a fresh window after unwinding.
+        tensor.fill_(1)
+        dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+        tensor.fill_(1)
+        with dist._coalescing_manager(device=device):
+            dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("use_manager", [False, True])
+    def test_other_thread_rejected_during_window(self, device, use_manager) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(32, device=device)
+        other = torch.ones_like(tensor)
+        errors = []
+        done = threading.Event()
+
+        def issue():
+            try:
+                torch.cuda.set_device(device)
+                if use_manager:
+                    with dist._coalescing_manager(group=pg, device=device):
+                        pg.allreduce([other]).wait()
+                else:
+                    pg.allreduce([other]).wait()
+            except Exception as error:
+                errors.append(error)
+            finally:
+                done.set()
+
+        pg._start_coalescing(device)
+        thread = threading.Thread(target=issue)
+        try:
+            pg.allreduce([tensor])
+            thread.start()
+            self.assertTrue(done.wait(30), "other thread blocked in an owned window")
+        finally:
+            pg._end_coalescing(device).wait()
+            if thread.ident is not None:
+                thread.join(30)
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(str(errors[0]), "another thread is coalescing")
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+        dist.all_reduce(other)
+        self.assertEqual(other, torch.full_like(other, self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_time_estimate_env_override(self, device) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        backend = dist.get_backend_impl(device=device)
+        with mock.patch.dict(os.environ, {"NCCL_COMM_BLOCKING": "0"}):
+            self.assertFalse(backend._supports_time_estimate)
+            with self.assertRaises(NotImplementedError):
+                with dist._time_estimator(device=device):
+                    self.fail("Nonblocking simulation must not open a group")
+
+    @requires_nccl()
+    @requires_nccl_version((2, 22), "Need NCCL 2.22+ for collective time estimation")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("collective", ["all_gather", "reduce_scatter"])
+    @parametrize("body_error", [False, True])
+    def test_functional_time_estimate(self, device, collective, body_error) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(32 * self.world_size, device=device)
+
+        def estimate():
+            with dist._time_estimator(group=pg, device=device) as context:
+                if collective == "all_gather":
+                    torch.ops._c10d_functional.all_gather_into_tensor(
+                        tensor, self.world_size, pg.group_name
+                    )
+                else:
+                    torch.ops._c10d_functional.reduce_scatter_tensor(
+                        tensor, "sum", self.world_size, pg.group_name
+                    )
+                if body_error:
+                    raise RuntimeError("estimator body failure")
+            return context.estimated_time
+
+        if body_error:
+            with self.assertRaisesRegex(RuntimeError, "estimator body failure"):
+                estimate()
+        else:
+            self.assertGreater(estimate(), 0)
+        dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(TEST_WITH_ROCM, "Checks NCCL CUDA kernel aggregation")
+    @parametrize(
+        "collective", ["all_reduce", "all_gather", "reduce_scatter", "all_to_all"]
+    )
+    def test_coalescing_reduces_launches(self, device, collective) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        if (
+            torch.profiler.ProfilerActivity.CUDA
+            not in torch.profiler.supported_activities()
+        ):
+            self.skipTest("CUDA profiling is unavailable")
+        count = 32 * self.world_size
+        inputs = [torch.ones(count, device=device) for _ in range(8)]
+        output_count = count
+        if collective == "all_gather":
+            output_count *= self.world_size
+        elif collective == "reduce_scatter":
+            output_count //= self.world_size
+        outputs = [torch.empty(output_count, device=device) for _ in inputs]
+
+        def issue():
+            for source, output in zip(inputs, outputs):
+                if collective == "all_reduce":
+                    dist.all_reduce(source)
+                elif collective == "all_gather":
+                    dist.all_gather_into_tensor(output, source)
+                elif collective == "reduce_scatter":
+                    dist.reduce_scatter_tensor(output, source)
+                else:
+                    dist.all_to_all_single(output, source)
+
+        issue()
+        torch.cuda.synchronize(device)
+        launches = []
+        for grouped in (False, True):
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ]
+            ) as prof:
+                if grouped:
+                    with dist._coalescing_manager(device=torch.device(device)):
+                        issue()
+                else:
+                    issue()
+                torch.cuda.synchronize(device)
+            launches.append(
+                sum(
+                    event.device_type == torch.autograd.DeviceType.CUDA
+                    and "nccl" in event.name.lower()
+                    for event in prof.events()
+                )
+            )
+        self.assertGreater(launches[0], 0)
+        self.assertGreater(launches[1], 0)
+        self.assertLess(launches[1], launches[0])
+
+
+instantiate_device_type_tests(
+    ProcessGroupNCCL2CoalescingTest, globals(), only_for="cuda"
+)
+
+
 @instantiate_parametrized_tests
 class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
     @property
@@ -809,6 +1156,65 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
         dist.destroy_process_group()
         del work
         gc.collect()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("abort_kind", ["world", "mesh", "pending"])
+    @parametrize("nonblocking", [False, True])
+    @parametrize("reconfigurable", [False, True])
+    def test_abort_preserves_coalescing_scope(
+        self, abort_kind, nonblocking, reconfigurable
+    ) -> None:
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.config.blocking = int(not nonblocking)
+        options.enable_reconfigure = reconfigurable
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            "nccl2",
+            pg_options=options,
+            world_size=self.world_size,
+            rank=self.rank,
+            store=store,
+            device_id=device,
+        )
+        pg = dist.distributed_c10d._get_default_group()
+        if reconfigurable:
+            backend = pg._get_backend(device)
+            if not backend.supports_reconfigure:
+                dist.destroy_process_group()
+                self.skipTest("NCCL communicator reconfiguration is unavailable")
+            backend.reconfigure(
+                self._reconfigure_options(store, 1, timedelta(seconds=30))
+            ).wait()
+            self.assertFalse(backend._supports_time_estimate)
+        tensor = torch.ones(4, device=device)
+        dist.all_reduce(tensor)
+        if abort_kind == "world":
+            dist.distributed_c10d._abort_process_group()
+        elif abort_kind == "mesh":
+            mesh = dist.device_mesh.init_device_mesh("cuda", (self.world_size,))
+            mesh.abort()
+            self.assertNotIn(pg, dist.distributed_c10d._world.pg_map)
+            self.assertNotIn(pg, dist.distributed_c10d._world.pg_names)
+            return
+        else:
+            pg._start_coalescing(device)
+            work = pg.allreduce([tensor])
+            queued_send = pg.send([tensor], (self.rank + 1) % self.world_size, 0)
+            pg.abort()
+            pg._end_coalescing(device).wait()
+            torch.cuda.synchronize(device)
+            self.assertEqual(
+                WorkResult(work.get_future_result().wait()), WorkResult.COMM_ERROR
+            )
+            self.assertEqual(
+                WorkResult(queued_send.get_future_result().wait()),
+                WorkResult.COMM_ERROR,
+            )
+            dist.distributed_c10d._abort_process_group()
+        self.assertFalse(dist.is_initialized())
 
     def _reconfigure_options(
         self, store: dist.Store, uuid: int, timeout: timedelta
@@ -1816,6 +2222,16 @@ class ProcessGroupNCCL2NonblockingTest(_ProcessGroupNCCL2OptionsTest):
         opts = dist.ProcessGroupNCCL2.Options()
         opts.config.blocking = 0
         return opts
+
+    @requires_nccl()
+    @requires_nccl_version((2, 22), "Need NCCL 2.22+ for collective time estimation")
+    @skip_if_lt_x_gpu(2)
+    def test_nonblocking_time_estimate_unsupported(self) -> None:
+        backend = dist.get_backend_impl(device=self.device)
+        self.assertFalse(backend._supports_time_estimate)
+        with self.assertRaises(NotImplementedError):
+            with dist._time_estimator(device=self.device):
+                self.fail("Nonblocking simulation must not open a group")
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)

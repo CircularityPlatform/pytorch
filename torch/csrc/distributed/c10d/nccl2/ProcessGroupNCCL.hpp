@@ -247,13 +247,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   bool supportsCoalescing() const override {
     return true;
   }
-  bool supportsTimeEstimation() const override {
-#ifdef NCCL_SIM_INFO_INITIALIZER
-    return true;
-#else
-    return false;
-#endif
-  }
+  bool supportsTimeEstimation() const override;
   bool supportsSplitting() const override {
     // A lazy_init communicator is created by every member on the first
     // operation, so ranks agree once it has started.
@@ -460,6 +454,33 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
+  class CoalescingGuard {
+   public:
+    explicit CoalescingGuard(ProcessGroupNCCL& pg, bool start = true);
+    ~CoalescingGuard();
+    CoalescingGuard(const CoalescingGuard&) = delete;
+    CoalescingGuard& operator=(const CoalescingGuard&) = delete;
+    void finish();
+
+   private:
+    ProcessGroupNCCL& pg_;
+    bool active_ = true;
+  };
+
+  bool isCoalescingThread() const;
+  void checkCoalescingThread() const;
+  void beginCoalescedGroup();
+  void endCoalescedGroup();
+  void flushCoalescedGroup();
+  void finishCoalescedGroup(ncclResult_t result);
+  std::optional<ncclResult_t> endCoalescedGroupForCancellation();
+  std::unique_lock<std::recursive_timed_mutex> acquireCoalescingLock(
+      bool deferIfCoalescing = false);
+  void closeCoalescing();
+  void finishWork(
+      const c10::intrusive_ptr<WorkNCCL>& work,
+      cudaStream_t stream);
+
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
   struct RedOpRAII {
@@ -758,6 +779,23 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 
   // Active coalescing batch (port of BackendWrapper). Engaged between
   // startCoalescing() and endCoalescing(); send()/recv() append into it.
+  struct CoalescingThreadState {
+    c10::intrusive_ptr<ProcessGroupNCCL> owner;
+    std::unique_lock<std::recursive_timed_mutex> lock;
+    ~CoalescingThreadState();
+  };
+  static thread_local CoalescingThreadState coalescing_thread_;
+  // Callers serialize issuance; this mutex protects scopes against teardown.
+  std::recursive_timed_mutex coalescing_mutex_;
+  std::atomic_flag coalescing_claimed_ = ATOMIC_FLAG_INIT;
+  std::atomic<size_t> reconfiguring_{0};
+  size_t coalescing_depth_ = 0;
+  bool nccl_group_active_ = false;
+  // Participants include operations flushed before their staging copies finish.
+  std::vector<c10::intrusive_ptr<WorkNCCL>> group_works_;
+  std::vector<c10::intrusive_ptr<WorkNCCL>> deferred_works_;
+  std::vector<c10::intrusive_ptr<WorkNCCL>> finalized_works_;
+  std::vector<std::shared_ptr<const void>> coalescing_configs_;
   std::optional<BatchSendRecv> coalescing_batch_;
   // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
   // returns a work covering all of them.
@@ -765,9 +803,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
   std::shared_ptr<CoalescedBatchResult> coalescing_result_;
 
-  // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;
-  std::vector<std::shared_ptr<const void>> time_estimate_configs_;
 
   std::unordered_map<
       unsigned long long,
