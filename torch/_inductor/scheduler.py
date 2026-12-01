@@ -6322,6 +6322,7 @@ class Scheduler:
         # mutation_real_name = {"buf1" : "buf0"}
         # in codegen we only use buf0, never buf1
         self.mutation_real_name: dict[str, str] = {}
+        self.buffer_alias_roots: dict[str, str] = {}
 
         # We handle mutation by renaming modified versions of the same
         # buffer in the dependency graph to prevent cycles.
@@ -6817,6 +6818,12 @@ class Scheduler:
             node for node in self.nodes if node.get_name() not in removed_node_names
         ] + list(fe_nodes)
 
+    def get_buffer_alias_root(self, name: str) -> str:
+        name = self.mutation_real_name.get(name, name)
+        while (root := self.buffer_alias_roots.get(name, name)) != name:
+            name = root
+        return name
+
     def compute_dependencies(self) -> None:
         """
         Create dependency edges between nodes, handling aliasing and
@@ -6859,6 +6866,8 @@ class Scheduler:
             DedupList
         )
 
+        last_alias_mutation = {}
+
         # handle aliasing by using python aliasing in name_to_users
         # if foo aliases bar then we will make name_to_users["foo"] point
         # to the same python list as name_to_users["bar"]
@@ -6890,6 +6899,23 @@ class Scheduler:
                         name_to_users[buf2_name] = name_to_users[buf1_name]
                     else:
                         name_to_users[buf1_name] = name_to_users[buf2_name]
+
+        alias_roots: dict[object, str] = {}
+        self.buffer_alias_roots = {
+            name: alias_roots.setdefault(users, name)
+            for name, users in name_to_users.items()
+        }
+
+        # Mutation versions retain the readers of their physical alias group.
+        # pyrefly: ignore [not-a-type]
+        mutation_users: dict[str, DedupList[NodeUser]] = {}
+
+        # pyrefly: ignore [not-a-type]
+        def get_users(name: str) -> DedupList[NodeUser]:
+            root = self.get_buffer_alias_root(name)
+            if root in mutation_users:
+                return mutation_users[root]
+            return name_to_users[name]
 
         # pyrefly: ignore [not-a-type]
         def rename(n: str) -> str:
@@ -7031,6 +7057,9 @@ class Scheduler:
             # add normal non-mutation dependencies
             for read in node.read_writes.reads:
                 if not isinstance(read, WeakDep):
+                    writer = last_alias_mutation.get(get_users(read.name))
+                    if writer is not None and writer != node.get_name():
+                        node.add_fake_dep(StarDep(writer))
                     add_user(read.name, node, node.can_inplace(read))
 
             node.update_mutated_names(self.mutation_renames)
@@ -7038,6 +7067,15 @@ class Scheduler:
             # update our renaming scheme for the next iteration
             for buf in node.get_outputs():
                 for alt_name in buf.get_mutations():
+                    if not buf.is_ordering_only():
+                        users = get_users(rename(alt_name))
+                        root = self.buffer_alias_roots.get(
+                            buf.get_name(), buf.get_name()
+                        )
+                        physical_root = self.get_buffer_alias_root(alt_name)
+                        self.buffer_alias_roots[root] = physical_root
+                        mutation_users[physical_root] = users
+                        last_alias_mutation[users] = buf.get_name()
                     self.mutation_renames[rename(alt_name)] = buf.get_name()
                     self.mutation_renames[alt_name] = buf.get_name()
                     self.mutation_real_name[buf.get_name()] = (
