@@ -190,6 +190,28 @@ with NIXLTransport(
     transport.write(memory.to_view(), storage.to_remote_buffer())
 ```
 
+## Mooncake backend
+
+{class}`~torch.distributed._transport.mooncake.MooncakeTransport` uses Mooncake's
+Transfer Engine. Peers exchange metadata directly by default
+(`metadata_server="P2PHANDSHAKE"`) or through an etcd, Redis, or HTTP metadata
+server, where each endpoint publishes a segment named `segment_name`.
+
+With Mooncake's TENT engine (`MC_USE_TENT=1`), `register_storage("FILE", ...)`
+registers a local file, which Mooncake reads and writes with io_uring or
+buffered I/O. The file must already hold the registered length. TENT opens
+files with `O_DIRECT`, so offsets, lengths, and host buffers should be aligned
+to the device block size (typically 4 KiB). TENT does not support
+notifications. Each FILE registration holds file descriptors until the
+transport closes, so scope a transport to a bounded set of files.
+
+```{eval-rst}
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeTransport
+   :members: register_storage
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeStorage
+   :members:
+```
+
 (storage)=
 ## Storage
 
@@ -210,6 +232,7 @@ Release storage with `unregister_storage`.
 | Backend | Memory types |
 | --- | --- |
 | NIXL (storage plugin) | `"FILE"`, `"OBJ"`, `"BLOCK"`; see [storage plugins](#storage-plugins) |
+| Mooncake (`MC_USE_TENT=1`) | `"FILE"` |
 
 Write a tensor to a file and read it back:
 
@@ -230,3 +253,7 @@ with NIXLTransport("cuda", plugin="GDS") as transport:
     transport.unregister_storage(storage)
 os.close(fd)
 ```
+
+With Mooncake, construct the transport with `MC_USE_TENT=1` set instead:
+`MooncakeTransport("cuda")`. Slices address offsets:
+`transport.write(view, file.slice(offset, view.size()))`.
