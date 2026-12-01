@@ -11,7 +11,7 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from .. import config
 from ..pattern_matcher import Arg, CallFunction, Match, register_graph_pattern
-from ..utils import is_bf16x9_matmul
+from ..utils import is_bf16x9_matmul, is_gpu
 from .split_cat import construct_pattern_matcher_pass
 
 
@@ -19,7 +19,7 @@ aten = torch.ops.aten
 log = logging.getLogger(__name__)
 
 # TODO: need a better strategy for decomposing mm
-# The following two constants are for CUDA device only
+# The following two constants are for GPU/accelerator devices
 MIN_FIRST_DIMENSION_DECOMPOSITION = 10240
 MAX_OTHER_DIMENSION_DECOMPOSITION = 32
 # The following two constants are for CPU device only
@@ -49,8 +49,50 @@ if "decompose_mm_pass" in config.post_grad_fusion_options:
     )
 
 
+def _decompose_mm_pass_options() -> dict:
+    return config.post_grad_fusion_options.get("decompose_mm_pass", {})
+
+
+def _gpu_thresholds(device_type: str) -> tuple[int, int]:
+    """Resolve the GPU decomposition thresholds for ``device_type``.
+
+    Per-device entries in ``post_grad_fusion_options["decompose_mm_pass"]
+    ["gpu_threshold_overrides"][device_type]`` take precedence over the
+    process-wide values (which default to the CUDA-tuned constants above).
+    Resolved at call time so devices can be tuned independently in one run.
+    """
+    overrides = (
+        _decompose_mm_pass_options()
+        .get("gpu_threshold_overrides", {})
+        .get(device_type, {})
+    )
+    return (
+        overrides.get(
+            "min_first_dimension_decomposition", min_first_dimension_decomposition
+        ),
+        overrides.get(
+            "max_other_dimension_decomposition", max_other_dimension_decomposition
+        ),
+    )
+
+
+def gpu_decomposition_disabled(device_type: str) -> bool:
+    """Whether mm/bmm decomposition is opted out for ``device_type``.
+
+    Backends that have not validated the CUDA-tuned thresholds (MPS, MTIA,
+    out-of-tree PrivateUse1 devices) can opt out via
+    ``post_grad_fusion_options["decompose_mm_pass"]["disable_gpu_devices"]``.
+    """
+    return device_type in _decompose_mm_pass_options().get("disable_gpu_devices", [])
+
+
 def check_device(a: Tensor, b: Tensor, device="cuda") -> bool:
     return (a.device.type == b.device.type) and (b.device.type == device)
+
+
+def check_gpu_device(a: Tensor, b: Tensor) -> bool:
+    device_type = a.device.type
+    return device_type == b.device.type and is_gpu(device_type)
 
 
 def realize_inputs(inputs: list[torch.fx.Node]):
@@ -71,19 +113,19 @@ def should_decompose_bmm(mat1, mat2) -> bool:
         or is_bf16x9_matmul(mat1.device.type, mat1.dtype)
     ):
         return False
-    if check_device(mat1, mat2, device="cuda") or check_device(
-        mat1, mat2, device="xpu"
-    ):
-        if mat1.shape[0] < min_first_dimension_decomposition:
+    if check_gpu_device(mat1, mat2):
+        if gpu_decomposition_disabled(mat1.device.type):
             return False
-        # 2 of m, n, k must be <= MAX_OTHER_DIMENSION_DECOMPOSITION
+        min_first, max_other = _gpu_thresholds(mat1.device.type)
+        if mat1.shape[0] < min_first:
+            return False
+        # 2 of m, n, k must be <= max_other_dimension_decomposition
         # use bool() to deal with BooleanAtom type
         if (
-            bool(mat1.shape[1] < max_other_dimension_decomposition)
-            + bool(mat1.shape[2] < max_other_dimension_decomposition)
-            + bool(mat2.shape[2] < max_other_dimension_decomposition)
-            < 2
-        ):
+            bool(mat1.shape[1] < max_other)
+            + bool(mat1.shape[2] < max_other)
+            + bool(mat2.shape[2] < max_other)
+        ) < 2:
             return False
         return True
     elif check_device(mat1, mat2, device="cpu"):
@@ -123,7 +165,7 @@ def should_decompose_mm(mat1, mat2) -> bool:
             - Both matrices must be 2-dimensional.
             - If the configuration option `skip_dynamic_shape_dim_check` is False:
                 - Decomposition is only considered for statically-shaped matrices.
-                - For CUDA devices: `mat1.shape[0]` must be at least `min_first_dimension_decomposition`,
+                - For GPU/accelerator devices: `mat1.shape[0]` must be at least `min_first_dimension_decomposition`,
                   and both dimensions of `mat2` must be less than `max_other_dimension_decomposition`.
                 - For CPU devices: All relevant dimensions must be less than or equal to their respective
                   CPU decomposition thresholds.
@@ -133,9 +175,14 @@ def should_decompose_mm(mat1, mat2) -> bool:
                 - The same dimension and device checks apply, but allow for dynamic/static uncertainty.
             - Returns False if any of the above conditions are not met.
     Notes:
-        - Relies on helper functions such as `is_node_meta_valid`, `check_device`, `statically_known_true`,
-          and `statically_known_false`, as well as configuration values like
+        - Relies on helper functions such as `is_node_meta_valid`, `check_device`, `check_gpu_device`,
+          `statically_known_true` and `statically_known_false`, as well as configuration values like
           `min_first_dimension_decomposition`, `max_other_dimension_decomposition`, etc.
+        - GPU-class devices share the CUDA-tuned thresholds by default. Devices can tune
+          themselves via ``post_grad_fusion_options["decompose_mm_pass"]
+          ["gpu_threshold_overrides"][device_type]`` or opt out entirely via
+          ``post_grad_fusion_options["decompose_mm_pass"]["disable_gpu_devices"]``;
+          both are resolved at call time.
         - Designed for use in graph optimization or fusion passes where decomposing large or dynamic
           matrix multiplications can improve performance or memory usage.
     """
@@ -150,20 +197,27 @@ def should_decompose_mm(mat1, mat2) -> bool:
         or is_bf16x9_matmul(mat1.device.type, mat1.dtype)
     ):
         return False
+    # Per-device GPU thresholds, resolved once per call so MPS/MTIA/out-of-tree
+    # devices can be tuned (or opted out) independently of CUDA/XPU.
+    gpu_device_gate = check_gpu_device(mat1, mat2)
+    if gpu_device_gate and gpu_decomposition_disabled(mat1.device.type):
+        return False
+    if gpu_device_gate:
+        gpu_min_first, gpu_max_other = _gpu_thresholds(mat1.device.type)
+    else:
+        gpu_min_first, gpu_max_other = (
+            min_first_dimension_decomposition,
+            max_other_dimension_decomposition,
+        )
     # case 1: we skip decompose mm if the input is dynamic shape
     if not config.post_grad_fusion_options["decompose_mm_pass"].get(
         "skip_dynamic_shape_dim_check", False
     ):
         return (
-            (
-                check_device(mat1, mat2, device="cuda")
-                or check_device(mat1, mat2, device="xpu")
-            )
-            and statically_known_true(
-                mat1.shape[0] >= min_first_dimension_decomposition
-            )
-            and statically_known_true(mat2.shape[0] < max_other_dimension_decomposition)
-            and statically_known_true(mat2.shape[1] < max_other_dimension_decomposition)
+            gpu_device_gate
+            and statically_known_true(mat1.shape[0] >= gpu_min_first)
+            and statically_known_true(mat2.shape[0] < gpu_max_other)
+            and statically_known_true(mat2.shape[1] < gpu_max_other)
         ) or (
             check_device(mat1, mat2, device="cpu")
             and statically_known_true(
@@ -179,29 +233,18 @@ def should_decompose_mm(mat1, mat2) -> bool:
     # case 2: we decompose mm if the input is dynamic shape
     else:
         return (
-            (
-                check_device(mat1, mat2, device="cuda")
-                or check_device(mat1, mat2, device="xpu")
+            gpu_device_gate
+            and (
+                statically_known_true(mat1.shape[0] >= gpu_min_first)
+                or not statically_known_false(mat1.shape[0] >= gpu_min_first)
             )
             and (
-                statically_known_true(
-                    mat1.shape[0] >= min_first_dimension_decomposition
-                )
-                or not statically_known_false(
-                    mat1.shape[0] >= min_first_dimension_decomposition
-                )
+                statically_known_true(mat2.shape[0] < gpu_max_other)
+                or not statically_known_false(mat2.shape[0] < gpu_max_other)
             )
             and (
-                statically_known_true(mat2.shape[0] < max_other_dimension_decomposition)
-                or not statically_known_false(
-                    mat2.shape[0] < max_other_dimension_decomposition
-                )
-            )
-            and (
-                statically_known_true(mat2.shape[1] < max_other_dimension_decomposition)
-                or not statically_known_false(
-                    mat2.shape[1] < max_other_dimension_decomposition
-                )
+                statically_known_true(mat2.shape[1] < gpu_max_other)
+                or not statically_known_false(mat2.shape[1] < gpu_max_other)
             )
         ) or (
             check_device(mat1, mat2, device="cpu")

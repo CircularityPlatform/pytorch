@@ -2,13 +2,17 @@
 
 import logging
 import unittest
+from unittest import mock
 
 import torch
 import torch._inductor
 from torch._dynamo.utils import counters
 from torch._inductor.fx_passes.decompose_mem_bound_mm import (
     check_device,
+    check_gpu_device,
+    gpu_decomposition_disabled,
     should_decompose_bmm,
+    should_decompose_mm,
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -25,7 +29,7 @@ from torch.testing._internal.common_utils import (
     preserves_unittest_skip_marks,
     subtest,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
+from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON, HAS_MPS
 from torch.testing._internal.triton_utils import requires_gpu
 
 
@@ -643,6 +647,205 @@ instantiate_device_type_tests(
     only_for=("cpu", "cuda", "xpu"),
     allow_xpu=True,
 )
+
+
+class _FakeDevice:
+    def __init__(self, device_type):
+        self.type = device_type
+
+
+class _FakeTensor:
+    def __init__(self, device_type):
+        self.device = _FakeDevice(device_type)
+
+
+class TestCheckGpuDevice(TestCase):
+    def test_out_of_tree_privateuseone_device_admitted(self):
+        # The PR's motivation: out-of-tree PrivateUse1 backends (e.g. NPU)
+        # register a DeviceInterface whose is_gpu() is True. is_gpu consults
+        # GPU_TYPES at call time, so patching the registry must flip both the
+        # device gate and the mm/bmm decomposition verdicts.
+        from torch._inductor import utils as inductor_utils
+
+        self.assertNotIn("privateuseone", inductor_utils.GPU_TYPES)
+        with mock.patch.object(
+            inductor_utils, "GPU_TYPES", [*inductor_utils.GPU_TYPES, "privateuseone"]
+        ):
+            fake_a = _FakeTensor("privateuseone")
+            fake_b = _FakeTensor("privateuseone")
+            self.assertTrue(check_gpu_device(fake_a, fake_b))
+            mat1 = _node_with_val(_FakeVal((10240, 8), "privateuseone"), "mat1")
+            mat2 = _node_with_val(_FakeVal((8, 8), "privateuseone"), "mat2")
+            with torch._inductor.config.patch(
+                post_grad_fusion_options={"decompose_mm_pass": {}}
+            ):
+                self.assertTrue(should_decompose_mm(mat1, mat2))
+                b1 = _node_with_val(_FakeVal((10240, 8, 8), "privateuseone"), "b1")
+                b2 = _node_with_val(_FakeVal((10240, 8, 8), "privateuseone"), "b2")
+                self.assertTrue(should_decompose_bmm(b1, b2))
+
+    def test_cpu_device_not_treated_as_gpu(self):
+        fake_a = _FakeTensor("cpu")
+        fake_b = _FakeTensor("cpu")
+        self.assertFalse(check_gpu_device(fake_a, fake_b))
+
+    def test_unregistered_device_type_not_treated_as_gpu(self):
+        fake_a = _FakeTensor("fakedev")
+        fake_b = _FakeTensor("fakedev")
+        self.assertFalse(check_gpu_device(fake_a, fake_b))
+
+    def test_mixed_device_types_rejected(self):
+        fake_a = _FakeTensor("cuda")
+        fake_b = _FakeTensor("cpu")
+        self.assertFalse(check_gpu_device(fake_a, fake_b))
+
+
+class _FakeVal:
+    def __init__(self, shape, device_type):
+        self.shape = shape
+        self.device = _FakeDevice(device_type)
+        self.dtype = torch.float32
+
+
+def _node_with_val(val, name):
+    graph = torch.fx.Graph()
+    node = graph.placeholder(name)
+    node.meta["val"] = val
+    return node
+
+
+class TestDecomposeMmDeviceGate(TestCase):
+    @torch._inductor.config.patch(post_grad_fusion_options={"decompose_mm_pass": {}})
+    def test_gate_admits_registered_gpu_device_types(self):
+        # mps-classified operands meet the accelerator thresholds
+        # (m >= 10240, k, n < 32): the gate flips from False to True,
+        # which is the behavior this PR adds.
+        mat1 = _node_with_val(_FakeVal((10240, 8), "mps"), "mat1")
+        mat2 = _node_with_val(_FakeVal((8, 8), "mps"), "mat2")
+        self.assertTrue(should_decompose_mm(mat1, mat2))
+        b1 = _node_with_val(_FakeVal((10240, 8, 8), "mps"), "b1")
+        b2 = _node_with_val(_FakeVal((10240, 8, 8), "mps"), "b2")
+        self.assertTrue(should_decompose_bmm(b1, b2))
+
+    @torch._inductor.config.patch(post_grad_fusion_options={"decompose_mm_pass": {}})
+    def test_gate_keeps_cpu_on_cpu_thresholds(self):
+        # The same shapes stay on the CPU thresholds (False), proving that
+        # in-tree device families keep their original per-family semantics.
+        mat1 = _node_with_val(_FakeVal((10240, 8), "cpu"), "mat1")
+        mat2 = _node_with_val(_FakeVal((8, 8), "cpu"), "mat2")
+        self.assertFalse(should_decompose_mm(mat1, mat2))
+
+    def test_gpu_threshold_overrides_are_per_device(self):
+        # mps accepts a smaller first dim via its per-device override while
+        # the default (CUDA-tuned) threshold still applies without one.
+        opts = {
+            "decompose_mm_pass": {
+                "gpu_threshold_overrides": {
+                    "mps": {"min_first_dimension_decomposition": 128},
+                }
+            }
+        }
+        mat1 = _node_with_val(_FakeVal((128, 8), "mps"), "mat1")
+        mat2 = _node_with_val(_FakeVal((8, 8), "mps"), "mat2")
+        with torch._inductor.config.patch(post_grad_fusion_options=opts):
+            self.assertTrue(should_decompose_mm(mat1, mat2))
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            self.assertFalse(should_decompose_mm(mat1, mat2))
+
+    def test_gate_opt_out_via_disable_gpu_devices(self):
+        # Even shapes that pass the thresholds are rejected when the device
+        # opts out of the pass.
+        opts = {"decompose_mm_pass": {"disable_gpu_devices": ["mps"]}}
+        mat1 = _node_with_val(_FakeVal((10240, 8), "mps"), "mat1")
+        mat2 = _node_with_val(_FakeVal((8, 8), "mps"), "mat2")
+        with torch._inductor.config.patch(post_grad_fusion_options=opts):
+            self.assertTrue(gpu_decomposition_disabled("mps"))
+            self.assertFalse(should_decompose_mm(mat1, mat2))
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            self.assertFalse(gpu_decomposition_disabled("mps"))
+            self.assertTrue(should_decompose_mm(mat1, mat2))
+
+    def _mps_mm_nodes(self, mat1_shape, mat2_shape):
+        return (
+            _node_with_val(_FakeVal(mat1_shape, "mps"), "mat1"),
+            _node_with_val(_FakeVal(mat2_shape, "mps"), "mat2"),
+        )
+
+    def _mps_mm_nodes_unbounded_inner(self):
+        """mm operands whose inner dims the shape env cannot bound."""
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        torch._check_is_size(size)
+        with FakeTensorMode(shape_env=shape_env):
+            mat1 = torch.empty(10240, size, device="mps")
+            mat2 = torch.empty(size, 8, device="mps")
+        graph = torch.fx.Graph()
+        node1 = graph.placeholder("mat1")
+        node1.meta["val"] = mat1
+        node2 = graph.placeholder("mat2")
+        node2.meta["val"] = mat2
+        return node1, node2
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "decompose_mm_pass": {"skip_dynamic_shape_dim_check": True}
+        }
+    )
+    def test_dynamic_shape_unprovable_dim_admitted(self):
+        # Dynamic branch on a GPU device: an unprovable inner dim is admitted
+        # ("not statically_known_false"), matching the CPU dynamic semantics.
+        mat1, mat2 = self._mps_mm_nodes_unbounded_inner()
+        self.assertTrue(should_decompose_mm(mat1, mat2))
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "decompose_mm_pass": {"skip_dynamic_shape_dim_check": True}
+        }
+    )
+    def test_dynamic_shape_proven_small_dim_rejected(self):
+        # A concrete dim proven to violate max_other stays rejected even when
+        # dynamic shapes are allowed.
+        mat1, mat2 = self._mps_mm_nodes((10240, 8), (64, 8))
+        self.assertFalse(should_decompose_mm(mat1, mat2))
+
+    def test_dynamic_shape_unprovable_dim_guards_without_skip(self):
+        mat1, mat2 = self._mps_mm_nodes_unbounded_inner()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            with self.assertRaises(GuardOnDataDependentSymNode):
+                should_decompose_mm(mat1, mat2)
+
+
+@unittest.skipUnless(HAS_MPS, "requires MPS")
+class TestDecomposeMmMpsEndToEnd(TestCase):
+    """End-to-end decomposition on MPS, a newly admitted device family."""
+
+    def test_mm_decomposed_and_correct(self):
+        # Per-device thresholds keep the fixture small: the default
+        # min_first_dimension_decomposition=10240 would materialize a
+        # [B, M, K, N] intermediate (~640 MiB at B=10240, M=K=N=32, fp16).
+        opts = {
+            "decompose_mm_pass": {
+                "gpu_threshold_overrides": {
+                    "mps": {"min_first_dimension_decomposition": 16},
+                }
+            }
+        }
+        with torch._inductor.config.patch(post_grad_fusion_options=opts):
+            counters.clear()
+            a = torch.randn(32, 8, dtype=torch.float16, device="mps")
+            b = torch.randn(8, 24, dtype=torch.float16, device="mps")
+            eager = torch.mm(a, b)
+            compiled, codes = run_and_get_code(torch.compile(torch.mm), a, b)
+            self.assertEqual(eager, compiled, atol=1e-2, rtol=1e-2)
+            self.assertEqual(counters["inductor"]["decompose_mm"], 1)
+            FileCheck().check("aten.sum").run(*codes)
+            counters.clear()
 
 
 if __name__ == "__main__":
