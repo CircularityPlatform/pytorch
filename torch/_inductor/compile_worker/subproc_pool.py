@@ -130,8 +130,9 @@ class _SubprocExceptionInfo:
     use it for the message in the exception thrown in the main process.
     """
 
-    def __init__(self, details: str) -> None:
+    def __init__(self, details: str, exc: Exception | None = None) -> None:
         self.details = details
+        self.exc = exc  # the job's exception, re-raised as the parent's __cause__
 
 
 class SubprocException(Exception):
@@ -424,7 +425,9 @@ class SubprocPool:
     def _resolve_future(future: Future[Any], result: object) -> None:
         try:
             if isinstance(result, _SubprocExceptionInfo):
-                future.set_exception(SubprocException(result.details))
+                exc = SubprocException(result.details)
+                exc.__cause__ = result.exc  # None if the pool, not the job, failed
+                future.set_exception(exc)
             elif isinstance(result, Exception):
                 future.set_exception(result)
             else:
@@ -926,9 +929,18 @@ class SubprocMain:
             job = typing.cast(Callable[[], object], pickler.loads(data))
             try:
                 result = job()
+            except Exception as e:
+                result = _SubprocExceptionInfo(traceback.format_exc(), e)
+            try:
+                return pickler.dumps(result)
             except Exception:
-                result = _SubprocExceptionInfo(traceback.format_exc())
-            return pickler.dumps(result)
+                if not isinstance(result, _SubprocExceptionInfo):
+                    raise
+                # The exception doesn't pickle: send its closest builtin type.
+                exc = result.exc
+                base = next(c for c in type(exc).__mro__ if c.__module__ == "builtins")
+                result.exc = base(f"{type(exc).__qualname__}: {exc}")
+                return pickler.dumps(result)
         finally:
             watchdog.clear_current_job()
 
