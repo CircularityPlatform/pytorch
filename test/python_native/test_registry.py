@@ -1,13 +1,23 @@
 # Owner(s): ["module: dsl-native-ops"]
 
 import contextlib
+import warnings
+from collections.abc import Callable
+from threading import Event, Thread
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch._dynamo.trace_rules as trace_rules
 import torch._native.registry as registry_module
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.testing._internal.common_utils import run_tests, skipIfTorchDynamo, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    set_warn_always_context,
+    skipIfTorchDynamo,
+    TestCase,
+)
 
 
 class _CowStateWrapperTensor(torch.Tensor):
@@ -416,6 +426,7 @@ def _restore_override_libs(registry, saved):
     return bool(clobbered)
 
 
+@instantiate_parametrized_tests
 @skipIfTorchDynamo("Runtime registry tests exercise the dispatcher directly")
 class TestRegistryRuntime(TestCase):
     """End-to-end runtime tests that exercise the real dispatcher.
@@ -429,10 +440,15 @@ class TestRegistryRuntime(TestCase):
         super().setUp()
         self.registry = registry_module
 
+        self._filters = self.enterContext(contextlib.ExitStack())
+        self._filters.enter_context(
+            torch.backends.python_native.m._preserve_filter_state()
+        )
         self._saved = {
             "graphs": dict(self.registry._graphs),
             "libs": dict(self.registry._libs),
             "override_libs": dict(self.registry._override_libs),
+            "eager_overrides": dict(self.registry._eager_overrides),
             # Installation writes a compile router here as well as into the
             # dispatcher, so a test that registers leaves one behind unless
             # this is restored -- and its op may be gone by then.
@@ -492,6 +508,9 @@ class TestRegistryRuntime(TestCase):
             self.registry._dispatch_key_to_lib_graph[k] = list(v)
         self.registry._native_decomp_overrides.clear()
         self.registry._native_decomp_overrides.update(self._saved["decomp_overrides"])
+        self.registry._eager_overrides.clear()
+        self.registry._eager_overrides.update(self._saved["eager_overrides"])
+        self._filters.close()
         if rebuild:
             self.registry._register_all_overrides()
 
@@ -503,6 +522,425 @@ class TestRegistryRuntime(TestCase):
             dispatch_key,
             self.registry._graphs[(lib_symbol, op_symbol, dispatch_key)],
         )
+
+    def _deferred_op(self, suffix: str) -> tuple[str, torch._ops.OpOverload]:
+        name = "_test_deferred_" + suffix
+        definition = self.enterContext(
+            torch.library._scoped_library("torch_nn", "FRAGMENT")
+        )
+        definition.define(f"{name}(Tensor x) -> Tensor")
+        native = self.enterContext(
+            torch.library._scoped_library("torch_nn", "IMPL", "CPU")
+        )
+        native.impl(name, lambda x: x + 1)
+        return name, getattr(torch.ops.torch_nn, name).default
+
+    def _register_deferred(
+        self,
+        name: str,
+        group: registry_module.DeferredInstallation,
+        *,
+        required: bool = False,
+        impl: registry_module._OpImplFn | None = None,
+    ) -> None:
+        self.registry.register_op_override(
+            "deferred",
+            "torch_nn",
+            name,
+            "CPU",
+            None if required else lambda x: True,
+            impl if impl is not None else lambda x: x + 2,
+            installation=group,
+            unconditional_override=required,
+        )
+
+    def test_aot_coverage_precedes_operator_predicates(self) -> None:
+        from torch._native import aot_manifest
+
+        name, op = self._deferred_op("aot")
+        calls = []
+
+        class Coverage:
+            def covers(self, args, kwargs) -> bool:
+                size = args[0].numel()
+                calls.append(size)
+                return size == 1
+
+        for matches in (False, True):
+
+            def cond(x: torch.Tensor, matches: bool = matches) -> bool:
+                if x.numel() == 1:
+                    raise AssertionError("predicate ran for an AOT-covered call")
+                return matches
+
+            self.registry.register_op_override(
+                "test_dsl",
+                "torch_nn",
+                name,
+                "CPU",
+                cond,
+                lambda x: torch.full_like(x, 42),
+            )
+        with patch.object(aot_manifest, "get_coverage", return_value=Coverage()):
+            self._install(name, "CPU", "torch_nn")
+        self.assertEqual(op(torch.ones(1)), torch.full((1,), 2.0))
+        self.assertEqual(op(torch.ones(2)), torch.full((2,), 42.0))
+        self.assertEqual(calls, [1, 2])
+
+    @parametrize(
+        "inplace,phase",
+        [
+            (False, "pending"),
+            (True, "pending"),
+            (False, "resolving"),
+            (False, "late"),
+            (False, "late_resolving"),
+        ],
+    )
+    def test_deferred_installation_preserves_preinit_controls(
+        self, inplace: bool, phase: str
+    ) -> None:
+        name, op = self._deferred_op("controls")
+        callbacks = []
+        started, release = Event(), Event()
+
+        def resolve() -> tuple[bool, None]:
+            if phase in ("resolving", "late_resolving"):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("support resolution was blocked")
+            return True, None
+
+        group = self.registry.DeferredInstallation(
+            schedule=(lambda fn: fn())
+            if phase == "late_resolving"
+            else callbacks.append,
+            resolve=resolve,
+        )
+        for value in (2, 3):
+            self._register_deferred(name, group, impl=lambda x, value=value: x + value)
+        if phase not in ("late", "late_resolving"):
+            self.registry._register_all_overrides()
+
+        def reverse(
+            op: str, key: str, graph: list[registry_module._OverrideNode]
+        ) -> list[registry_module._OverrideNode]:
+            if inplace:
+                graph.reverse()
+                return graph
+            return list(reversed(graph))
+
+        self.registry.reorder_graphs_from_user_function(
+            reverse, reregister_overrides=phase != "late_resolving"
+        )
+        if phase in ("pending", "late"):
+            self.registry.deregister_op_overrides(disable_dsl_names="deferred")
+            callbacks[0]()
+        else:
+            activate = (
+                callbacks[0]
+                if phase == "resolving"
+                else lambda: self.registry.reenable_op_overrides(
+                    enable_dsl_names="deferred"
+                )
+            )
+            thread = Thread(target=activate, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5))
+                self.registry.deregister_op_overrides(disable_dsl_names="deferred")
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+        x = torch.tensor([2.0])
+        self.assertEqual(op(x), torch.tensor([3.0]))
+        self.registry.reenable_op_overrides(enable_dsl_names="deferred")
+        self.assertEqual(op(x), torch.tensor([5.0]))
+
+    @parametrize(
+        "supported,routing_error", [(False, False), (True, False), (True, True)]
+    )
+    def test_deferred_installation_resolves_once(
+        self, supported: bool, routing_error: bool
+    ) -> None:
+        self.enterContext(set_warn_always_context(True))
+        self.enterContext(warnings.catch_warnings())
+        warnings.simplefilter("error")
+        name, op = self._deferred_op("once")
+        calls = []
+
+        def resolve():
+            calls.append(None)
+            return supported, lambda x: x.numel() == 1
+
+        group = self.registry.DeferredInstallation(
+            schedule=lambda fn: fn(), resolve=resolve
+        )
+        self._register_deferred(name, group)
+        self.registry._register_all_overrides()
+        if routing_error:
+            from torch._native import aot_manifest
+
+            with patch.object(
+                aot_manifest, "get_coverage", side_effect=RuntimeError("routing failed")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "routing failed"):
+                    self.registry.reenable_op_overrides(enable_dsl_names="deferred")
+        compile = self.registry.native_decomp_table(overrides_only=True)[op]
+        group._activate()
+        group._start()
+        self.registry.deregister_op_overrides(disable_dsl_names="deferred")
+        self.registry.reenable_op_overrides(enable_dsl_names="deferred")
+        self.assertEqual(
+            op(torch.tensor([2.0])), torch.tensor([4.0 if supported else 3.0])
+        )
+        self.assertEqual(op(torch.tensor([2.0, 3.0])), torch.tensor([3.0, 4.0]))
+        if supported:
+            self.assertEqual(compile(torch.tensor([2.0])), torch.tensor([4.0]))
+        else:
+            self.assertIs(compile(torch.tensor([2.0])), NotImplemented)
+        self.assertEqual(calls, [None])
+
+    @parametrize(
+        "required,phase",
+        [
+            (False, "schedule"),
+            (False, "resolve"),
+            (True, "prepare"),
+            (True, "schedule"),
+            (True, "schedule_guarded"),
+            (True, "install"),
+            (True, "foreign_inline"),
+            (True, "foreign_queued"),
+            (False, "repair_inline"),
+            (False, "repair_queued"),
+        ],
+    )
+    def test_deferred_installation_failure(self, required: bool, phase: str) -> None:
+        name, op = self._deferred_op("failure")
+        callbacks: list[Callable[[], None]] = []
+        if phase.startswith(("foreign_", "repair_")):
+            inline = phase.endswith("inline")
+            foreign_node: registry_module._OverrideNode | None = None
+            repair_key: tuple[str, str, str] | None = None
+
+            def resolve() -> tuple[bool, None]:
+                nonlocal repair_key
+                if foreign_node is not None:
+                    foreign_node.node_id = ""
+                else:
+                    bad, _ = self._deferred_op("bad_repair")
+                    self.registry.register_op_override(
+                        "broken", "torch_nn", bad, "CPU", lambda x: True, lambda x: x
+                    )
+                    repair_key = ("torch_nn", bad, "CPU")
+                    self.registry._graphs[repair_key][-1].node_id = ""
+                    self.registry._activation_context.rebuild.add(repair_key)
+                return True, None
+
+            def schedule(fn: Callable[[], None]) -> None:
+                callbacks.append(fn)
+                if inline:
+                    fn()
+
+            group = self.registry.DeferredInstallation(
+                schedule=schedule, resolve=resolve
+            )
+            self._register_deferred(name, group)
+            second, op2 = self._deferred_op("failure_secondary")
+            self._register_deferred(second, group)
+            if required:
+                foreign = self.registry.DeferredInstallation(schedule=schedule)
+                self.registry.register_op_override(
+                    "foreign",
+                    "torch_nn",
+                    name,
+                    "CPU",
+                    None,
+                    lambda x: x,
+                    installation=foreign,
+                    unconditional_override=True,
+                )
+                foreign_node = self.registry._graphs[("torch_nn", name, "CPU")][-1]
+            self.registry._register_all_overrides()
+            compile = self.registry.native_decomp_table(overrides_only=True)[op2]
+            group._activate()
+            x = torch.tensor([2.0])
+            if required:
+                with self.assertRaisesRegex(
+                    RuntimeError, "Required deferred installation"
+                ):
+                    op(x)
+                self.assertEqual(op2(x), torch.tensor([3.0]))
+                self.assertIs(compile(x), NotImplemented)
+            else:
+                self.assertEqual(op(x), torch.tensor([4.0]))
+                if repair_key is None:
+                    raise AssertionError("expected a failed repair key")
+                with self.assertRaisesRegex(ValueError, "non-empty node_id"):
+                    self.registry._register_overrides_from_graph(
+                        *repair_key, self.registry._graphs[repair_key]
+                    )
+            healthy_name, healthy_op = self._deferred_op("healthy_after_failure")
+            healthy = self.registry.DeferredInstallation(schedule=schedule)
+            self._register_deferred(healthy_name, healthy)
+            self._install(healthy_name, "CPU", lib_symbol="torch_nn")
+            healthy._activate()
+            self.assertEqual(healthy_op(x), torch.tensor([4.0]))
+            return
+
+        def fail() -> tuple[bool, None]:
+            raise RuntimeError("backend unavailable")
+
+        def schedule(fn: Callable[[], None]) -> None:
+            if phase in ("schedule", "schedule_guarded"):
+                fail()
+            callbacks.append(fn)
+
+        group = self.registry.DeferredInstallation(
+            schedule=schedule, resolve=fail if phase == "resolve" else None
+        )
+        self._register_deferred(name, group, required=required)
+        if phase == "schedule_guarded":
+            self.registry.register_op_override(
+                "guarded",
+                "torch_nn",
+                name,
+                "CPU",
+                lambda x: True,
+                lambda x: x,
+                eager_guard=lambda x: False,
+            )
+        if phase == "prepare":
+            with patch.object(
+                self.registry,
+                "_register_node_impl",
+                side_effect=RuntimeError("backend unavailable"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "backend unavailable"):
+                    self.registry._register_all_overrides()
+            return
+        self.registry._register_all_overrides()
+        if phase == "resolve":
+            callbacks[0]()
+        elif phase == "install":
+            original = self.registry._register_graph
+
+            def fail_install(*args, **kwargs) -> None:
+                original(*args, **kwargs)
+                fail()
+
+            with patch.object(
+                self.registry, "_register_graph", side_effect=fail_install
+            ):
+                callbacks[0]()
+        group._activate()
+        x = torch.tensor([2.0])
+        if required:
+            with self.assertRaisesRegex(
+                RuntimeError, "Required deferred installation"
+            ) as error:
+                op(x)
+            self.assertEqual(str(error.exception.__cause__), "backend unavailable")
+        else:
+            self.assertEqual(op(x), torch.tensor([3.0]))
+            self.assertIs(
+                self.registry.native_decomp_table(overrides_only=True).get(
+                    op, lambda *args: NotImplemented
+                )(x),
+                NotImplemented,
+            )
+
+    @parametrize("phase", ("prepare", "install", "late_prepare"))
+    def test_deferred_installation_rolls_back_partial_installation(
+        self, phase: str
+    ) -> None:
+        first, op1 = self._deferred_op("partial_a")
+        second, op2 = self._deferred_op("partial_b")
+        callbacks = []
+        broken = False
+
+        def compatible(*args: object, **kwargs: object) -> bool:
+            if broken:
+                raise AssertionError("failed installation's guard was called")
+            return True
+
+        group = self.registry.DeferredInstallation(
+            schedule=callbacks.append, resolve=lambda: (True, compatible)
+        )
+        self.registry.register_op_override(
+            "other", "torch_nn", first, "CPU", lambda x: True, lambda x: x + 4
+        )
+        for name in (first, second):
+            self._register_deferred(name, group)
+        if phase == "prepare":
+            original = self.registry._register_node_impl
+
+            def fail(lib, node, key):
+                if node.installation is group:
+                    raise RuntimeError("preparation failed")
+                original(lib, node, key)
+
+            with patch.object(self.registry, "_register_node_impl", side_effect=fail):
+                self.registry._register_all_overrides()
+        else:
+            self.registry._register_all_overrides()
+            saved_compile = self.registry.native_decomp_table(overrides_only=True)
+            if phase == "late_prepare":
+                callbacks[0]()
+                self.registry.register_op_override(
+                    "broken_ordinary",
+                    "torch_nn",
+                    second,
+                    "CPU",
+                    lambda x: False,
+                    lambda x: x,
+                )
+                original = self.registry._register_node_impl
+
+                def fail_prepare(
+                    lib: torch.library.Library,
+                    node: registry_module._OverrideNode,
+                    key: str,
+                ) -> None:
+                    nonlocal broken
+                    if node.installation is group:
+                        broken = True
+                        raise RuntimeError("preparation failed")
+                    if node.dsl_name == "broken_ordinary":
+                        raise RuntimeError("ordinary preparation failed")
+                    original(lib, node, key)
+
+                with patch.object(
+                    self.registry, "_register_node_impl", side_effect=fail_prepare
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "ordinary preparation failed"
+                    ):
+                        self.registry.reenable_op_overrides(enable_dsl_names="deferred")
+                x = torch.tensor([2.0])
+                self.assertEqual(saved_compile[op1](x), torch.tensor([6.0]))
+                self.assertIs(saved_compile[op2](x), NotImplemented)
+            else:
+                original = self.registry._register_graph
+
+                def fail(*args, **kwargs):
+                    nonlocal broken
+                    original(*args, **kwargs)
+                    if args[1] == second:
+                        broken = True
+                        raise RuntimeError("installation failed")
+
+                with patch.object(self.registry, "_register_graph", side_effect=fail):
+                    callbacks[0]()
+        x = torch.tensor([2.0])
+        self.assertEqual(op1(x), torch.tensor([6.0]))
+        self.assertEqual(op2(x), torch.tensor([3.0]))
+        self.registry.deregister_op_overrides(disable_dsl_names="other")
+        self.registry.reenable_op_overrides(enable_dsl_names="deferred")
+        self.assertEqual(op1(x), torch.tensor([3.0]))
+        self.assertEqual(op2(x), torch.tensor([3.0]))
 
     def test_teardown_restores_the_fallback_of_a_replaced_override(self):
         """An override installed over one that is already there must not
@@ -637,27 +1075,32 @@ class TestRegistryRuntime(TestCase):
 
         self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
 
-    def test_folded_dynamo_flag_on_real_tensors_does_not_recurse(self):
-        """A residual eager frame carrying Dynamo's folded
-        is_dynamo_compiling()==True must NOT divert to the aten overload:
-        that call re-enters the dispatcher from the top, back into this
-        router (RecursionError). Real tensors always take eager dispatch.
-        """
+    @parametrize("allow_guard", (False, True))
+    def test_folded_dynamo_flag_on_real_tensors_does_not_recurse(
+        self, allow_guard: bool
+    ) -> None:
+        r"""Residual eager calls obey guards without recursive dispatch."""
         cond_calls = [0]
 
-        def cond(*a, **k):
+        def cond(*a: object, **k: object) -> bool:
             # Reached only from the re-entrant call the shortcut triggers, so
             # the guard must be held here: this also fails if the shortcut is
             # removed and cond is consulted directly.
             self.assertTrue(getattr(self.registry._router_active, "on", False))
             cond_calls[0] += 1
-            return False
+            return True
 
-        def impl(a, b):
-            raise AssertionError("impl should not be called when cond=False")
+        def impl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(a, 42.0)
 
         self.registry.register_op_override(
-            "test_dsl", "aten", "mul.Tensor", "CPU", cond, impl
+            "test_dsl",
+            "aten",
+            "mul.Tensor",
+            "CPU",
+            cond,
+            impl,
+            eager_guard=lambda *args: allow_guard,
         )
         self._install("mul.Tensor", "CPU")
 
@@ -669,9 +1112,9 @@ class TestRegistryRuntime(TestCase):
         with patch.object(torch.compiler, "is_dynamo_compiling", return_value=True):
             out = torch.ops.aten.mul.Tensor(a, b)
 
-        self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
-        # Eager dispatch ran (cond consulted) exactly once: no runaway re-entry.
-        self.assertEqual(cond_calls[0], 1)
+        expected = [42.0, 42.0] if allow_guard else [8.0, 15.0]
+        self.assertEqual(out.tolist(), expected)
+        self.assertEqual(cond_calls[0], int(allow_guard))
 
     def test_dynamo_shortcut_still_fires_for_outer_call(self):
         """The re-entrancy guard must not disable the shortcut itself: an
@@ -702,19 +1145,32 @@ class TestRegistryRuntime(TestCase):
         self.assertEqual(cond_calls[0], 1)
         self.assertFalse(getattr(self.registry._router_active, "on", False))
 
-    def test_dynamo_shortcut_preserves_cow_fallback(self):
-        """COW inputs must keep using the eager fallback path under Dynamo."""
+    @parametrize("allow_guard", (None, False, True))
+    def test_dynamo_shortcut_preserves_cow_fallback(
+        self, allow_guard: bool | None
+    ) -> None:
+        r"""COW inputs retain their storage state through guarded compiled calls."""
         sentinel_called = [False]
 
-        def cond(*a, **k):
+        def cond(*a: object, **k: object) -> bool:
             sentinel_called[0] = True
-            return False
+            return allow_guard is True
 
-        def impl(a, b):
-            raise AssertionError("impl should not be called when cond=False")
+        def impl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(a, 42.0)
+
+        def guard(a: torch.Tensor, b: torch.Tensor) -> bool:
+            self.assertTrue(torch._C._is_cow_tensor(a))
+            return bool(allow_guard)
 
         self.registry.register_op_override(
-            "test_dsl", "aten", "mul.Tensor", "CPU", cond, impl
+            "test_dsl",
+            "aten",
+            "mul.Tensor",
+            "CPU",
+            cond,
+            impl,
+            eager_guard=guard if allow_guard is not None else None,
         )
         self._install("mul.Tensor", "CPU")
 
@@ -730,8 +1186,9 @@ class TestRegistryRuntime(TestCase):
 
         out = fn(a, b)
 
-        self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
-        self.assertTrue(sentinel_called[0])
+        expected = [42.0, 42.0] if allow_guard else [8.0, 15.0]
+        self.assertEqual(out.tolist(), expected)
+        self.assertEqual(sentinel_called[0], allow_guard is not False)
         self.assertTrue(torch._C._is_cow_tensor(a))
         self.assertTrue(torch._C._is_cow_tensor(b))
 
@@ -1044,14 +1501,19 @@ class TestRegistryRuntime(TestCase):
         self.assertEqual(out.shape, torch.Size([3, 4]))
         self.assertEqual(out.dtype, torch.float32)
 
-    def test_unconditional_override_cond_none(self):
-        """`cond=None` + `unconditional_override=True` must substitute a
-        trivially-true predicate so the impl fires on every call.
-        """
-        call_count = [0]
+    @parametrize("deferred", (False, True))
+    def test_unconditional_override_cond_none(self, deferred: bool) -> None:
+        """Required implementations remain usable for compilation before readiness."""
+        callbacks = []
+        group = (
+            self.registry.DeferredInstallation(schedule=callbacks.append)
+            if deferred
+            else None
+        )
 
         def impl(a, b):
-            call_count[0] += 1
+            if a.numel() > 2:
+                raise RuntimeError("unsupported input")
             return torch.full_like(a, 5.0)
 
         self.registry.register_op_override(
@@ -1061,42 +1523,67 @@ class TestRegistryRuntime(TestCase):
             "CPU",
             None,
             impl,
+            installation=group,
             unconditional_override=True,
         )
-        self._install("mul.Tensor", "CPU")
+        if deferred:
+            self.registry.reenable_op_overrides(enable_dsl_names="test_dsl")
+        else:
+            self._install("mul.Tensor", "CPU")
+        a, b = torch.tensor([2.0, 3.0]), torch.tensor([4.0, 5.0])
+        mul = torch.ops.aten.mul.Tensor
+        decomposition = self.registry.native_decomp_table(overrides_only=True)[mul]
+        self.assertEqual(decomposition(a, b).tolist(), [5.0, 5.0])
+        if deferred:
+            callbacks[0]()
+        self.assertEqual(mul(a, b).tolist(), [5.0, 5.0])
+        zero = torch.zeros(1)
+        self.assertEqual(mul(zero, zero).tolist(), [5.0])
+        with self.assertRaisesRegex(RuntimeError, "unsupported input"):
+            mul(torch.ones(3), torch.ones(3))
 
-        a = torch.tensor([2.0, 3.0])
-        b = torch.tensor([4.0, 5.0])
-        self.assertTrue(
-            torch.equal(torch.ops.aten.mul.Tensor(a, b), torch.tensor([5.0, 5.0]))
+    @parametrize("option", ("runtime", "support", "guard", "unconditional_guard"))
+    def test_incompatible_override_options_are_rejected(self, option: str) -> None:
+        group = self.registry.DeferredInstallation(
+            schedule=lambda fn: fn(), resolve=lambda: (True, None)
         )
-        self.assertTrue(
-            torch.equal(
-                torch.ops.aten.mul.Tensor(torch.tensor([0.0]), torch.tensor([0.0])),
-                torch.tensor([5.0]),
-            )
-        )
-        self.assertEqual(call_count[0], 2)
-
-    def test_unconditional_override_rejects_runtime_initialization(self):
-        with self.assertRaisesRegex(
-            ValueError, "try_initialize_runtime cannot be provided"
-        ):
+        options, message = {
+            "runtime": (
+                dict(unconditional_override=True, try_initialize_runtime=lambda: True),
+                "try_initialize_runtime cannot be provided",
+            ),
+            "support": (
+                dict(unconditional_override=True, installation=group),
+                "Unconditional overrides cannot use",
+            ),
+            "guard": (
+                dict(installation=group, eager_guard=lambda *args: True),
+                "Deferred installation supplies its own eager guard",
+            ),
+            "unconditional_guard": (
+                dict(unconditional_override=True, eager_guard=lambda *args: True),
+                "Unconditional overrides cannot use",
+            ),
+        }[option]
+        with self.assertRaisesRegex(ValueError, message):
             self.registry.register_op_override(
                 "test_dsl",
                 "aten",
                 "mul.Tensor",
                 "CPU",
-                None,
+                lambda a, b: True,
                 lambda a, b: a,
-                try_initialize_runtime=lambda: True,
-                unconditional_override=True,
+                **options,
             )
 
-    # torch.equal, not assertEqual, below: assertEqual computes its tolerances with
-    # tensor*float, which this UNCONDITIONAL override on mul.Tensor also catches, so
-    # the comparison helper would run through the override under test.
-    def _register_unconditional_mul(self):
+    # Compare values without calling the overridden mul.Tensor for tolerance checks.
+    def _register_unconditional_mul(self, deferred: bool = False):
+        group = (
+            self.registry.DeferredInstallation(schedule=lambda fn: fn())
+            if deferred
+            else None
+        )
+
         def impl(a, b):
             return torch.full_like(a, 5.0)
 
@@ -1108,20 +1595,23 @@ class TestRegistryRuntime(TestCase):
             None,
             impl,
             unconditional_override=True,
+            installation=group,
         )
         self._install("mul.Tensor", "CPU")
+        if deferred:
+            self.registry._register_all_overrides()
         return torch.tensor([2.0, 3.0]), torch.tensor([4.0, 5.0])
 
-    def test_unconditional_override_survives_disable(self):
-        """An unconditional override IS the implementation, so the user-facing disable
-        must leave it installed: masking it changes what the op computes."""
-        a, b = self._register_unconditional_mul()
-        overridden = torch.tensor([5.0, 5.0])
-        self.assertTrue(torch.equal(torch.ops.aten.mul.Tensor(a, b), overridden))
+    @parametrize("deferred", (False, True))
+    def test_unconditional_override_survives_disable(self, deferred: bool) -> None:
+        r"""Disabling overrides must retain required implementations."""
+        a, b = self._register_unconditional_mul(deferred)
+        overridden = [5.0, 5.0]
+        self.assertEqual(torch.ops.aten.mul.Tensor(a, b).tolist(), overridden)
 
         try:
             self.registry.deregister_op_overrides(disable_dsl_names="test_dsl")
-            self.assertTrue(torch.equal(torch.ops.aten.mul.Tensor(a, b), overridden))
+            self.assertEqual(torch.ops.aten.mul.Tensor(a, b).tolist(), overridden)
         finally:
             self.registry.reenable_op_overrides(enable_dsl_names="test_dsl")
 
@@ -1141,6 +1631,7 @@ class TestRegistryRuntime(TestCase):
             self.registry.reenable_op_overrides(enable_dsl_names="test_dsl")
 
 
+@instantiate_parametrized_tests
 @skipIfTorchDynamo("Runtime registry tests exercise the dispatcher directly")
 class TestRegistryNonAtenNamespace(TestCase):
     """Overrides on namespaces other than `aten`.
@@ -1166,8 +1657,9 @@ class TestRegistryNonAtenNamespace(TestCase):
 
         self._saved_graphs = dict(self.registry._graphs)
         self._saved_override_libs = dict(self.registry._override_libs)
+        self._saved_eager_overrides = dict(self.registry._eager_overrides)
         # Installing an override also records a compile router keyed on the
-        # overload (`_native_decomp_overrides`), which `native_decomp_table()`
+        # (overload, dispatch key), which `native_decomp_table()`
         # merges. Without this, a router for an op destroyed with the scoped
         # library below outlives the test.
         self._saved_decomp_overrides = dict(self.registry._native_decomp_overrides)
@@ -1241,6 +1733,8 @@ class TestRegistryNonAtenNamespace(TestCase):
         self.registry._graphs.update(self._saved_graphs)
         self.registry._native_decomp_overrides.clear()
         self.registry._native_decomp_overrides.update(self._saved_decomp_overrides)
+        self.registry._eager_overrides.clear()
+        self.registry._eager_overrides.update(self._saved_eager_overrides)
         if rebuild:
             self.registry._register_all_overrides()
         for name, saved in self._saved_maps.items():
@@ -1256,9 +1750,22 @@ class TestRegistryNonAtenNamespace(TestCase):
             lib_symbol, op_symbol, dispatch_key, self.registry._graphs[key]
         )
 
-    def _register(self, cond, impl, lib_symbol=None):
+    def _register(
+        self,
+        cond,
+        impl,
+        lib_symbol: str | None = None,
+        *,
+        installation: registry_module.DeferredInstallation | None = None,
+    ) -> None:
         self.registry.register_op_override(
-            "test_dsl", lib_symbol or self.NS, "twice", "CPU", cond, impl
+            "test_dsl",
+            lib_symbol or self.NS,
+            "twice",
+            "CPU",
+            cond,
+            impl,
+            installation=installation,
         )
 
     def test_graph_key_and_node_carry_the_namespace(self):
@@ -1267,10 +1774,31 @@ class TestRegistryNonAtenNamespace(TestCase):
         self.assertIn(key, self.registry._graphs)
         self.assertEqual(self.registry._graphs[key][0].lib_symbol, self.NS)
 
-    def test_cond_true_routes_to_impl(self):
-        self._register(lambda *a, **k: True, lambda x: torch.full_like(x, 99.0))
-        self._install(self.NS)
-        self.assertEqual(self.op(torch.tensor([1.0, 2.0])), torch.tensor([99.0, 99.0]))
+    @parametrize("deferred", (False, True))
+    def test_cond_true_routes_to_impl(self, deferred: bool) -> None:
+        callbacks = []
+        group = (
+            self.registry.DeferredInstallation(schedule=callbacks.append)
+            if deferred
+            else None
+        )
+        self._register(
+            lambda *a, **k: True, lambda x: torch.full_like(x, 99.0), installation=group
+        )
+        if deferred:
+            self.registry.reenable_op_overrides(enable_dsl_names="test_dsl")
+        else:
+            self._install(self.NS)
+        x = torch.tensor([1.0, 2.0])
+        if deferred:
+            self.assertEqual(self.op(x), x * 2)
+        self.assertEqual(
+            self.registry.native_decomp_table(overrides_only=True)[self.op](x),
+            torch.tensor([99.0, 99.0]),
+        )
+        if deferred:
+            callbacks[0]()
+        self.assertEqual(self.op(x), torch.tensor([99.0, 99.0]))
 
     def test_cond_false_falls_back_to_composite_kernel(self):
         def impl(x):
@@ -1323,7 +1851,9 @@ class TestRegistryNonAtenNamespace(TestCase):
         self.registry._native_decomp_overrides.update(self._saved_decomp_overrides)
 
         self.assertEqual(dict(self.registry._native_decomp_overrides), before)
-        self.assertNotIn(self.op, self.registry._native_decomp_overrides)
+        self.assertNotIn(
+            self.op, self.registry.native_decomp_table(overrides_only=True)
+        )
 
     def _register_both(self):
         self._register(lambda *a, **k: True, lambda x: torch.full_like(x, 99.0))
@@ -1378,17 +1908,25 @@ class TestRegistryNonAtenNamespace(TestCase):
         )
         self.assertNotIn("twice", self.registry.get_dsl_operations("test_dsl"))
 
-    def test_undefined_op_raises_on_install(self):
-        """A namespace whose op is not in the dispatcher must fail loudly at
-        install time rather than silently registering nothing.
-
-        Loud failure is the deliberate contract: a registration naming an op
-        that does not resolve breaks `import torch` rather than degrading
-        quietly. Unlike `aten`, whose ops the build guarantees, a non-aten
-        op's existence is a runtime property, so drift is caught before it
-        ships by the drift-guard test that accompanies each such override.
-        """
-        self._register(lambda *a, **k: True, lambda x: x, lib_symbol=self.MISSING_NS)
+    @parametrize("order", ("ordinary", "ordinary_first", "deferred_first"))
+    def test_undefined_op_raises_on_install(self, order: str) -> None:
+        r"""Ordinary nodes propagate missing-symbol errors in either node order."""
+        group = self.registry.DeferredInstallation(schedule=lambda fn: fn())
+        nodes = [("test_dsl", None)]
+        if order != "ordinary":
+            nodes.append(("deferred", group))
+        if order == "deferred_first":
+            nodes.reverse()
+        for backend, installation in nodes:
+            self.registry.register_op_override(
+                backend,
+                self.MISSING_NS,
+                "twice",
+                "CPU",
+                lambda x: True,
+                lambda x: x,
+                installation=installation,
+            )
         with self.assertRaisesRegex(AttributeError, "not found; is the namespace"):
             self._install(self.MISSING_NS)
 

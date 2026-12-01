@@ -90,15 +90,10 @@ class TestNativeDecompTable(TestCase):
         self.registry._filter_state._op_symbols.clear()
         self.registry._filter_state._dispatch_keys.clear()
 
-    def _destroy_live_libs(self):
-        """Tear down every live override + _native IMPL library and clear
-        their dicts. `_override_libs` is keyed by (namespace, op, dispatch
-        key), so this covers all namespaces. The C++ dispatcher has no
-        per-kernel removal, so Library._destroy() is the only way to
-        unregister."""
-        for lib in list(self.registry._override_libs.values()):
-            lib._destroy()
-        self.registry._override_libs.clear()
+    def _destroy_live_libs(self) -> None:
+        r"""Destroy live libraries; teardown rebuilds them from saved graphs."""
+        for key in list(self.registry._override_libs):
+            self.registry._destroy_override(*key)
         for lib in list(self.registry._libs.values()):
             lib._destroy()
         self.registry._libs.clear()
@@ -208,18 +203,14 @@ class TestNativeDecompTable(TestCase):
         self.assertGreater(len(table), 100)
 
     def test_table_override_wins_on_conflict(self):
-        """If an op has both a default decomp and a registered override,
-        the override wins (merged last)."""
-        self._register("add.Tensor", _always_true, _make_fill_impl(99))
-
-        # The stored override is a router closure that wraps our impl -- not
-        # our impl directly -- so we verify table identity against the
-        # closure we queued.
-        table = native_decomp_table()
-        self.assertIs(
-            table[torch.ops.aten.add.Tensor],
-            self.registry._native_decomp_overrides[torch.ops.aten.add.Tensor],
-        )
+        r"""Registered implementations take precedence over existing decompositions."""
+        op = torch.ops.aten.silu.default
+        x = torch.ones(3)
+        default = torch.export.default_decompositions()[op](x)
+        self._register("silu", _always_true, _make_fill_impl(99))
+        actual = native_decomp_table()[op](x)
+        self.assertEqual(actual, torch.full_like(x, 99))
+        self.assertNotEqual(actual, default)
 
     def test_table_overrides_only(self):
         """overrides_only=True returns just the registered overrides."""
