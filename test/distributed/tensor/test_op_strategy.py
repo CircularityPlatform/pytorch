@@ -489,6 +489,36 @@ class TestReductionStrategy(TestCase):
         )
 
 
+class TestEmptyChannelShardStrategy(TestCase):
+    def setUp(self):
+        super().setUp()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=3, store=FakeStore()
+        )
+
+    def tearDown(self):
+        super().tearDown()
+        torch.distributed.destroy_process_group()
+
+    def test_adaptive_avg_pool2d_backward(self):
+        # 4 channels on 3 ranks leave the last rank none. The CUDA kernel of
+        # _adaptive_avg_pool2d_backward returns early for an empty grad_input,
+        # so only there do the channel shards stay without redistribution.
+        op = torch.ops.aten._adaptive_avg_pool2d_backward.default
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        for device_type, placement in [("cpu", Replicate()), ("cuda", Shard(1))]:
+            mesh = DeviceMesh(device_type, torch.arange(3), _init_backend=False)
+            specs = []
+            for shape in [(2, 4, 2, 2), (2, 4, 8, 8)]:
+                t = torch.empty(shape, device="meta")
+                meta = TensorMeta(t.shape, t.stride(), t.dtype)
+                specs.append(DTensorSpec(mesh, (Shard(1),), tensor_meta=meta))
+            schema = OpSchema(op, tuple(specs), {})
+            out = propagator.propagate_op_sharding_non_cached(schema)
+            self.assertEqual(out.output_spec.placements, (placement,))
+            self.assertEqual(out.needs_redistribute, device_type == "cpu")
+
+
 # -------------Test op strategy registration-------------
 # custom op without List[Tensor] as input
 # reference: https://docs.pytorch.org/docs/stable/library.html#torch.library.register_autograd
