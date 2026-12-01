@@ -1238,6 +1238,7 @@ class TritonTemplateKernel(TritonKernel):
             val = V.graph.sizevars.lookup_precomputed_size(val)
         if runtime and isinstance(val, (int, sympy.Integer)):
             result = self.args.seed_offset(f"ks_{name}_{index}", int(val))
+        else:
             result = texpr(self.rename_indexing(val))
         if self.index_dtype == "tl.int64":
             return f"tl.full([], {result}, dtype=INDEX_DTYPE)"
